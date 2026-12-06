@@ -1,0 +1,19 @@
+# =============================================================================
+# Identity Guard - Python dependencies (pinned)
+# =============================================================================
+
+# --- Microsoft Presidio (latest) - PII detection -----------------------------
+presidio-analyzer==2.2.366
+
+# --- NLP engine required by Presidio's default AnalyzerEngine ----------------
+spacy==3.8.18
+
+# --- Web framework -----------------------------------------------------------
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+
+# --- PII token encryption (AES-256-GCM) --------------------------------------
+cryptography==51.0.0
+
+# --- .env loading -------------------------------------------------------------
+python-dotenv==1.2.4

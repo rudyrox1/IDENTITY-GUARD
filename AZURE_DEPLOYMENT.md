@@ -1,0 +1,243 @@
+# Identity Guard — Azure App Service Deployment
+
+Run Identity Guard on **Azure Web App Service (Linux, Python)** — **no Docker
+image**. Code is deployed from **GitHub** via **GitHub Actions**, and every
+secret that lives in `.env` locally lives in **Azure Key Vault** in the cloud.
+The app code itself is **unchanged**: it reads `CRYPTO_KEY`, `API_KEY`, … from
+environment variables, and that is exactly what App Service provides.
+
+> **Secrets rule (read first):** the actual keys never touch GitHub. Key Vault
+> is the source of truth. GitHub stores only **six IDs/names** (client id,
+> tenant id, subscription id, resource group, web app name, vault name) and
+> authenticates to Azure with a **federated OIDC credential** — no client
+> secret at all. Full rationale and hardening: **[AZURE_GITHUB_SECRETS.md](AZURE_GITHUB_SECRETS.md)**.
+
+---
+
+## 1. Architecture
+
+```
+                       ┌──────────────────────────────────────────────────────┐
+                       │                     Azure                            │
+                       │                                                      │
+   ┌────────────┐ push ┌──────────────┐ OIDC  ┌──────────────┐ app settings │
+   │   GitHub   │──────▶│   GitHub     │──────▶│  Azure Key   │─────────────▶│
+   │  repo +    │       │   Actions    │ token │   Vault      │  env vars    │
+   │  workflow  │       │  (no client  │       │ CRYPTO_KEY   │              │
+   └────────────┘       │   secret)    │       │ API_KEY ...  │ ┌───────────▶│ App Service
+       ▲                └──────────────┘       └──────▲───────┘ │  ┌────────│  (Linux, Py 3.12)
+       │ deploy                                     │ read     │  │        │  startup.sh
+       └─────────────────────────────────────────────┴──────────┘  │ uvicorn│  (workers=1)
+                                                                    └────────│  :PORT
+                                                                             ▼
+                                                                     https://<app>.azurewebsites.net
+```
+
+Secrets flow: **Key Vault → (GitHub Actions, at deploy time) → App Service app
+settings → environment variables → `app/config.py`**. The app never reads a
+`.env` file in the cloud; `load_dotenv()` is a harmless no-op there.
+
+## 2. What changes vs. the local (Docker) deployment
+
+| Concern | Local (Docker Compose) | Azure (this doc) |
+|---|---|---|
+| Runtime | container built from `Dockerfile` | App Service Linux, Python 3.12 |
+| Startup | compose `up` | `startup.sh` (pip install → spaCy model → uvicorn) |
+| Secrets | `.env` file on the host | Key Vault → app settings (env vars) |
+| Deploy | `docker compose up -d --build` | push to `main` → GitHub Actions zip-deploy |
+| Health | compose healthcheck | `GET /health` + CI smoke test |
+
+## 3. Prerequisites
+
+- An Azure subscription with a resource plan budget (a **B1** plan works; **S1**
+  recommended — the spaCy `en_core_web_lg` model needs ~1 GB RAM per worker,
+  and we run `workers=1`).
+- **Azure CLI** installed and logged in: `az login`.
+- A **GitHub account** (repo) — the code is not a git repository yet, see step 1.
+- ~15 minutes of setup. After that, every deploy is a `git push`.
+
+## 4. Step 0 — Your two keys
+
+You need values for `CRYPTO_KEY` and `API_KEY` (the other six settings have
+sane defaults). Either:
+
+- **Generate them now** and keep them for `seed`:
+  ```bash
+  openssl rand -hex 32   # → CRYPTO_KEY
+  openssl rand -hex 32   # → API_KEY  (share this one with your API clients)
+  ```
+- or let step 5 (`seed`) generate them into Key Vault directly. If you already
+  have a local `.env` with working values, `seed` copies them over — same
+  `CRYPTO_KEY` means tokens encrypted locally still decrypt in the cloud.
+
+## 5. Step 1 — Push the code to GitHub
+
+```bash
+cd /path/to/IDENTITY_GUARD
+git init
+git add .gitignore README.md .env.example app/ requirements.txt \
+        docker-compose.yml Dockerfile .github/ scripts/ \
+        startup.sh AZURE_DEPLOYMENT.md AZURE_GITHUB_SECRETS.md \
+        API.md INSTALLATION.md USER_GUIDE.md ADMIN_OPS.md
+# .env is NOT added — it is gitignored and holds live secrets
+git commit -m "Identity Guard: app + Azure deployment package"
+# Create the repo on GitHub (private) and push, default branch = main
+git remote add origin git@github.com:OWNER/IDENTITY_GUARD.git
+git push -u origin main
+```
+
+`AZURE_GITHUB_SECRETS.md` explains exactly what is safe in a repo and what is
+not. **`.env` must never be committed.**
+
+## 6. Step 2 — Create the Entra app + federated credential
+
+1. In the **Entra (Azure AD) admin center**: *Identity → App registrations →
+   New registration* → name `Identity Guard CI`.
+2. Note the **Application (client) id** — that is `IG_CI_CLIENT_ID`.
+   **Do not create a client secret** — the federated credential replaces it.
+3. Grant it the right to read secrets (the bootstrap script does this, but you
+   can also do it in the portal: *Key Vault → Identity → add `Key Vault
+   Secrets User` on the vault).
+4. Register the GitHub Actions runner as a trusted issuer — the bootstrap
+   script does this in one command (step 8).
+
+## 7. Step 3 — Provision Azure (one command)
+
+```bash
+export IG_CI_CLIENT_ID=<the client id from step 2>
+bash scripts/azure_bootstrap.sh create-all
+```
+
+This creates: the resource group `ig-azure-rg` (override: `IG_RESOURCE_GROUP`,
+`IG_LOCATION`, `IG_SKU`), the App Service plan, the Linux web app
+`ig-identityguard` with `PYTHON_VERSION=3.12` and
+`WEBSITE_STARTUP_FILE=startup.sh`, a **tenant-restricted** Key Vault
+`ig-identityguard-kv` with **soft-delete (90 d) + purge protection**, and the
+**`Key Vault Secrets User`** role assignment for your CI client id.
+
+Names are stable by default; if the web app name is already taken globally,
+re-run with `IG_WEBAPP_NAME=ig-identityguard-XXXX`.
+
+## 8. Step 4 — Seed the vault
+
+```bash
+# from the project dir (reads .env if present, generates otherwise):
+bash scripts/azure_bootstrap.sh seed
+
+# register the GitHub runner issuer (OIDC) for your repo:
+IG_REPO=OWNER/IDENTITY_GUARD bash scripts/azure_bootstrap.sh federate
+```
+
+After `seed`, all 8 secrets exist in the vault: `CRYPTO_KEY`, `API_KEY`,
+`PII_ENTITIES`, `PII_LANGUAGE`, `MIN_SCORE`, `MAX_TEXT_LENGTH`, `LOG_LEVEL`,
+`EXPOSE_DOCS`.
+
+## 9. Step 5 — Add GitHub secrets (IDs only)
+
+GitHub → repo → **Settings → Secrets and variables → Actions → New repository
+secret**. Add exactly these six — **none of them is a credential**:
+
+| Secret | Value (from `az` / the script output) |
+|---|---|
+| `AZURE_CLIENT_ID` | the Entra app client id |
+| `AZURE_TENANT_ID` | `az account show --query tenantId -o tsv` |
+| `AZURE_SUBSCRIPTION_ID` | `az account show --query id -o tsv` |
+| `AZURE_RESOURCE_GROUP` | `ig-azure-rg` (or your override) |
+| `AZURE_WEBAPP_NAME` | `ig-identityguard` (or your override) |
+| `AZURE_KEYVAULT_NAME` | `ig-identityguard-kv` (or your override) |
+
+That is the complete set of Azure material GitHub ever holds. See
+[AZURE_GITHUB_SECRETS.md](AZURE_GITHUB_SECRETS.md) for the threat model behind
+this design and the client-secret fallback (not recommended).
+
+## 10. Step 6 — First deploy
+
+- The workflow **`.github/workflows/azure-appservice-deploy.yml`** runs on
+  `push` to `main` and on manual **Run workflow**.
+- Watch the run: **login → read Key Vault → push app settings → zip-deploy →
+  smoke test**.
+- **First boot is slow** — `startup.sh` downloads `en_core_web_lg` (~560 MB) on
+  the first start. The CI smoke test polls `/health` for up to ~12 minutes.
+  Subsequent restarts are fast (model cached on the site filesystem).
+
+## 11. Step 7 — Verify
+
+```bash
+BASE=https://ig-identityguard.azurewebsites.net
+KEY=<your API_KEY>        # from Key Vault: az keyvault secret show ... --name API_KEY
+
+curl -s $BASE/health
+curl -s -X POST $BASE/v1/encrypt -H 'Content-Type: application/json' \
+     -H "X-API-Key: $KEY" \
+     -d '{"text":"My name is John Smith and my phone is 1-404-468-0678."}'
+# → "text" carries …-pii tokens; "detected" shows PERSON + PHONE_NUMBER
+```
+
+The CI run already did this end-to-end (including the decrypt round-trip and
+the 401 checks) — a green run *is* the verification.
+
+## 12. Day-2 operations
+
+**Rotate `API_KEY` (zero downtime).** `API_KEY` accepts a comma-separated
+list: append the new key → deploy → switch clients → drop the old key.
+Scripted:
+
+```bash
+bash scripts/azure_bootstrap.sh rotate api    # appends, prints the exact steps
+```
+
+**Rotate `CRYPTO_KEY`.**
+
+```bash
+bash scripts/azure_bootstrap.sh rotate crypto
+```
+
+⚠ Tokens encrypted under the old key become undecryptable (they will surface
+as `failed_count > 0`). Only rotate when no in-flight tokens matter, and
+re-encrypt anything you need to keep.
+
+**Disable the public docs in production:**
+
+```bash
+az webapp config appsettings set -g ig-azure-rg -n ig-identityguard \
+  --settings EXPOSE_DOCS=false
+```
+
+Then re-run a deploy (or restart the app) to pick it up.
+
+**Scaling.** `workers=1` is deliberate — the spaCy model lives in-process, and
+N workers = N copies in RAM. Scale by adding instances (App Service auto-scale)
+or a second app + Front Door, not by raising workers on a small plan.
+
+**Monitoring.** App Service logs: *Diagnostic settings* → Stream Logs /
+Application Insights. Application logs are JSON to stdout; PII bodies are never
+logged.
+
+**Teardown.**
+
+```bash
+bash scripts/azure_bootstrap.sh destroy      # deletes the resource group
+```
+
+## 13. Troubleshooting
+
+| Symptom | Likely cause / fix |
+|---|---|
+| 503 / timeout on first call | First boot downloading the spaCy model — wait; `startup.sh` logs each phase. Check *Console* logs in the portal. |
+| `Missing required environment variable 'CRYPTO_KEY'` | App settings not pushed — run the workflow again, or check the `Push Key Vault values` step for RBAC errors. |
+| 401 on every call | `API_KEY` app setting is empty or the header is wrong (`X-API-Key` or `Authorization: Bearer`). |
+| `The client ... does not have permission to perform action 'Microsoft.KeyVault/vaults/secrets/read'` | RBAC role missing — `create-all` (or add `Key Vault Secrets User` on the vault for the CI client). |
+| Deployment stuck, app never healthy | Portal → *App Service → Diagnostics → Console* shows the `startup.sh` phases; a pip failure prints its own traceback. |
+| Cold start after idle | Free/Basic plans can throttle; on B1/S1 check *Scale out* and the plan's CPU% (100% sustained → step up a tier). |
+
+## 14. New files introduced by this deployment
+
+| File | Purpose |
+|---|---|
+| `startup.sh` | App Service startup: pip install → spaCy model (cached) → uvicorn on `$PORT` |
+| `.github/workflows/azure-appservice-deploy.yml` | OIDC login → Key Vault → app settings → zip deploy → smoke test |
+| `scripts/azure_bootstrap.sh` | `create-all` / `seed` / `rotate` / `federate` / `status` / `destroy` |
+| `AZURE_DEPLOYMENT.md` | this procedure |
+| `AZURE_GITHUB_SECRETS.md` | how GitHub stays credential-free (OIDC), hardening, rotation runbook |
+| `Identity_Guard_Azure_Deployment.pptx` | presentation of this deployment |
+| `azure_presentation.txt` | speaker notes for the above |

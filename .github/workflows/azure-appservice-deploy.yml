@@ -1,0 +1,139 @@
+# =============================================================================
+# Identity Guard — deploy to Azure App Service (Linux, Python). No Docker.
+#
+# Flow:
+#   GitHub repo  ->  Actions  ->  login to Azure via OIDC (no client secret)
+#     ->  read CRYPTO_KEY / API_KEY / ... from Azure Key Vault
+#     ->  write them into the App Service app settings (they reach the app as
+#         environment variables — the app never sees a .env file)
+#     ->  zip-deploy the code from this repo
+#     ->  smoke-test the live service (health + encrypt/decrypt round trip)
+#
+# Required GitHub repo secrets (values are IDs/names, NOT credentials):
+#   AZURE_CLIENT_ID         Entra app (client) id used by CI
+#   AZURE_TENANT_ID         AAD tenant id
+#   AZURE_SUBSCRIPTION_ID   Azure subscription id
+#   AZURE_RESOURCE_GROUP    resource group of the web app
+#   AZURE_WEBAPP_NAME       App Service app name
+#   AZURE_KEYVAULT_NAME     Key Vault holding the runtime secrets
+#
+# Setup procedure: see AZURE_DEPLOYMENT.md and AZURE_GITHUB_SECRETS.md.
+# =============================================================================
+name: Azure App Service deploy (Identity Guard)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      AZURE_RESOURCE_GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
+      AZURE_WEBAPP_NAME: ${{ secrets.AZURE_WEBAPP_NAME }}
+      AZURE_KEYVAULT_NAME: ${{ secrets.AZURE_KEYVAULT_NAME }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 1) Authenticate to Azure with a federated (OIDC) credential.
+      #    No client secret is stored anywhere in GitHub — see
+      #    AZURE_GITHUB_SECRETS.md for the setup.
+      - name: Log in to Azure (OIDC federated credential)
+        uses: Azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # 2) Pull the runtime secrets from Key Vault into the job environment.
+      #    NOTE: these values are NOT GitHub secrets, so they are not
+      #    auto-masked in logs. Never echo them (this workflow does not).
+      - name: Read secrets from Azure Key Vault
+        uses: Azure/KeyVault@v2
+        with:
+          azure-key-vault: ${{ secrets.AZURE_KEYVAULT_NAME }}
+          secrets: |
+            CRYPTO_KEY
+            API_KEY
+            PII_ENTITIES
+            PII_LANGUAGE
+            MIN_SCORE
+            MAX_TEXT_LENGTH
+            LOG_LEVEL
+            EXPOSE_DOCS
+
+      # 3) Make the Key Vault values available to the app as app settings
+      #    (env vars). Done before the code deploy so the restart triggered
+      #    by the deploy already sees the current values.
+      - name: Push Key Vault values as App Service settings
+        uses: Azure/appservice-deploy-app-settings-action@v1
+        with:
+          app-name: ${{ secrets.AZURE_WEBAPP_NAME }}
+          resource-group: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          app-settings: |
+            CRYPTO_KEY=${CRYPTO_KEY}
+            API_KEY=${API_KEY}
+            PII_ENTITIES=${PII_ENTITIES}
+            PII_LANGUAGE=${PII_LANGUAGE}
+            MIN_SCORE=${MIN_SCORE}
+            MAX_TEXT_LENGTH=${MAX_TEXT_LENGTH}
+            LOG_LEVEL=${LOG_LEVEL}
+            EXPOSE_DOCS=${EXPOSE_DOCS}
+
+      # 4) Deploy the code from this repo (zip package — no Docker image).
+      #    startup.sh at the repo root is picked up by App Service and runs
+      #    pip install + spacy model (cached) + uvicorn.
+      - name: Deploy to App Service (zip deploy)
+        uses: Azure/webapps@v2
+        with:
+          app-name: ${{ secrets.AZURE_WEBAPP_NAME }}
+          resource-group: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          pack: true
+          deployZipPackage: true
+
+      # 5) Smoke-test the live service. First boot can take many minutes
+      #    (spaCy model download), so poll /health before giving up.
+      - name: Smoke test (health + round trip)
+        env:
+          BASE_URL: "https://${{ secrets.AZURE_WEBAPP_NAME }}.azurewebsites.net"
+          IG_API_KEY: "${{ env.API_KEY }}"
+        run: |
+          set -euo pipefail
+          echo "Waiting for $BASE_URL to become healthy (first boot is slow)..."
+          up=0
+          for i in $(seq 1 72); do          # up to ~12 minutes
+            if curl -fsS -o /dev/null "$BASE_URL/health" 2>/dev/null; then up=1; break; fi
+            sleep 10
+          done
+          if [[ "$up" != "1" ]]; then
+            echo "FAIL: service did not become healthy" >&2
+            exit 1
+          fi
+          echo "health: $(curl -fsS "$BASE_URL/health")"
+
+          ORIG='My name is John Smith and my phone is 1-404-468-0678.'
+          ENC=$(curl -fsS -X POST "$BASE_URL/v1/encrypt" \
+            -H 'Content-Type: application/json' -H "X-API-Key: $IG_API_KEY" \
+            -d "$(python3 -c 'import json,sys; print(json.dumps({"text": sys.argv[1]}))' "$ORIG")")
+          echo "encrypt: $ENC"
+          ENC_TEXT=$(echo "$ENC" | python3 -c 'import json,sys; print(json.load(sys.stdin)["text"])')
+          echo "$ENC_TEXT" | grep -qE -- '[A-Za-z0-9_-]{32,}-pii' || { echo "FAIL: no -pii tokens" >&2; exit 1; }
+
+          DEC=$(curl -fsS -X POST "$BASE_URL/v1/decrypt" \
+            -H 'Content-Type: application/json' -H "X-API-Key: $IG_API_KEY" \
+            -d "$(python3 -c 'import json,sys; print(json.dumps({"text": sys.argv[1]}))' "$ENC_TEXT")")
+          echo "decrypt: $DEC"
+          echo "$DEC" | python3 - "$ORIG" <<'PY'
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d["text"] == sys.argv[1], "round-trip mismatch"
+          assert d.get("failed_count", 0) == 0, "failed_count != 0"
+          print("round trip OK")
+          PY
+          echo "Smoke test passed."
