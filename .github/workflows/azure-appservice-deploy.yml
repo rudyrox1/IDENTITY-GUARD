@@ -52,39 +52,50 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       # 2) Pull the runtime secrets from Key Vault into the job environment.
+      #    Vault secret names use HYPHENS (Key Vault forbids underscores);
+      #    the job env vars keep the underscore names the app expects.
       #    NOTE: these values are NOT GitHub secrets, so they are not
       #    auto-masked in logs. Never echo them (this workflow does not).
       - name: Read secrets from Azure Key Vault
-        uses: Azure/KeyVault@v2
-        with:
-          azure-key-vault: ${{ secrets.AZURE_KEYVAULT_NAME }}
-          secrets: |
-            CRYPTO_KEY
-            API_KEY
-            PII_ENTITIES
-            PII_LANGUAGE
-            MIN_SCORE
-            MAX_TEXT_LENGTH
-            LOG_LEVEL
-            EXPOSE_DOCS
+        shell: bash
+        env:
+          VAULT: ${{ secrets.AZURE_KEYVAULT_NAME }}
+        run: |
+          set -euo pipefail
+          get() {  # job_env_var  vault_secret_name
+            local value
+            value="$(az keyvault secret show --vault-name "$VAULT" --name "$2" --query value -o tsv)"
+            printf '%s=%s\n' "$1" "$value" >> "$GITHUB_ENV"
+          }
+          get CRYPTO_KEY      CRYPTO-KEY
+          get API_KEY         API-KEY
+          get PII_ENTITIES    PII-ENTITIES
+          get PII_LANGUAGE    PII-LANGUAGE
+          get MIN_SCORE       MIN-SCORE
+          get MAX_TEXT_LENGTH MAX-TEXT-LENGTH
+          get LOG_LEVEL       LOG-LEVEL
+          get EXPOSE_DOCS     EXPOSE-DOCS
 
       # 3) Make the Key Vault values available to the app as app settings
       #    (env vars). Done before the code deploy so the restart triggered
-      #    by the deploy already sees the current values.
+      #    by the deploy already sees the current values. The underscored
+      #    names below are App Service setting names — the app reads them
+      #    as env vars; only the Key Vault names were hyphenated.
       - name: Push Key Vault values as App Service settings
-        uses: Azure/appservice-deploy-app-settings-action@v1
-        with:
-          app-name: ${{ secrets.AZURE_WEBAPP_NAME }}
-          resource-group: ${{ secrets.AZURE_RESOURCE_GROUP }}
-          app-settings: |
-            CRYPTO_KEY=${CRYPTO_KEY}
-            API_KEY=${API_KEY}
-            PII_ENTITIES=${PII_ENTITIES}
-            PII_LANGUAGE=${PII_LANGUAGE}
-            MIN_SCORE=${MIN_SCORE}
-            MAX_TEXT_LENGTH=${MAX_TEXT_LENGTH}
-            LOG_LEVEL=${LOG_LEVEL}
-            EXPOSE_DOCS=${EXPOSE_DOCS}
+        shell: bash
+        run: |
+          set -euo pipefail
+          az webapp config appsettings set \
+            -g "$AZURE_RESOURCE_GROUP" -n "$AZURE_WEBAPP_NAME" \
+            --settings \
+              "CRYPTO_KEY=$CRYPTO_KEY" \
+              "API_KEY=$API_KEY" \
+              "PII_ENTITIES=$PII_ENTITIES" \
+              "PII_LANGUAGE=$PII_LANGUAGE" \
+              "MIN_SCORE=$MIN_SCORE" \
+              "MAX_TEXT_LENGTH=$MAX_TEXT_LENGTH" \
+              "LOG_LEVEL=$LOG_LEVEL" \
+              "EXPOSE_DOCS=$EXPOSE_DOCS"
 
       # 4) Deploy the code from this repo (zip package — no Docker image).
       #    startup.sh at the repo root is picked up by App Service and runs
@@ -102,9 +113,9 @@ jobs:
       - name: Smoke test (health + round trip)
         env:
           BASE_URL: "https://${{ secrets.AZURE_WEBAPP_NAME }}.azurewebsites.net"
-          IG_API_KEY: "${{ env.API_KEY }}"
         run: |
           set -euo pipefail
+          : "${API_KEY:?API_KEY missing — check the 'Read secrets from Key Vault' step}"
           echo "Waiting for $BASE_URL to become healthy (first boot is slow)..."
           up=0
           for i in $(seq 1 72); do          # up to ~12 minutes
@@ -119,14 +130,14 @@ jobs:
 
           ORIG='My name is John Smith and my phone is 1-404-468-0678.'
           ENC=$(curl -fsS -X POST "$BASE_URL/v1/encrypt" \
-            -H 'Content-Type: application/json' -H "X-API-Key: $IG_API_KEY" \
+            -H 'Content-Type: application/json' -H "X-API-Key: $API_KEY" \
             -d "$(python3 -c 'import json,sys; print(json.dumps({"text": sys.argv[1]}))' "$ORIG")")
           echo "encrypt: $ENC"
           ENC_TEXT=$(echo "$ENC" | python3 -c 'import json,sys; print(json.load(sys.stdin)["text"])')
           echo "$ENC_TEXT" | grep -qE -- '[A-Za-z0-9_-]{32,}-pii' || { echo "FAIL: no -pii tokens" >&2; exit 1; }
 
           DEC=$(curl -fsS -X POST "$BASE_URL/v1/decrypt" \
-            -H 'Content-Type: application/json' -H "X-API-Key: $IG_API_KEY" \
+            -H 'Content-Type: application/json' -H "X-API-Key: $API_KEY" \
             -d "$(python3 -c 'import json,sys; print(json.dumps({"text": sys.argv[1]}))' "$ENC_TEXT")")
           echo "decrypt: $DEC"
           echo "$DEC" | python3 - "$ORIG" <<'PY'

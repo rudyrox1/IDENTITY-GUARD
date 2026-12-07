@@ -128,9 +128,11 @@ bash scripts/azure_bootstrap.sh seed
 IG_REPO=OWNER/IDENTITY_GUARD bash scripts/azure_bootstrap.sh federate
 ```
 
-After `seed`, all 8 secrets exist in the vault: `CRYPTO_KEY`, `API_KEY`,
-`PII_ENTITIES`, `PII_LANGUAGE`, `MIN_SCORE`, `MAX_TEXT_LENGTH`, `LOG_LEVEL`,
-`EXPOSE_DOCS`.
+After `seed`, all 8 secrets exist in the vault. Key Vault forbids
+underscores in secret names, so they use **hyphens**: `CRYPTO-KEY`, `API-KEY`,
+`PII-ENTITIES`, `PII-LANGUAGE`, `MIN-SCORE`, `MAX-TEXT-LENGTH`, `LOG-LEVEL`,
+`EXPOSE-DOCS`. The deploy workflow maps them back to the underscored names
+the app reads as env vars — you never have to deal with the mapping.
 
 ## 9. Step 5 — Add GitHub secrets (IDs only)
 
@@ -164,7 +166,7 @@ this design and the client-secret fallback (not recommended).
 
 ```bash
 BASE=https://ig-identityguard.azurewebsites.net
-KEY=<your API_KEY>        # from Key Vault: az keyvault secret show ... --name API_KEY
+KEY=<your API_KEY>        # from Key Vault: az keyvault secret show ... --name API-KEY
 
 curl -s $BASE/health
 curl -s -X POST $BASE/v1/encrypt -H 'Content-Type: application/json' \

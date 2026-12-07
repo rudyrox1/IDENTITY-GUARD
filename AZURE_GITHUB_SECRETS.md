@@ -30,19 +30,21 @@ The design below is the answer to each row.
 
 | Secret | Stored in | Used by | Never stored in |
 |---|---|---|---|
-| `CRYPTO_KEY` (AES-256 key material) | **Key Vault** secret `CRYPTO_KEY` | the app (via env var) | GitHub, the repo, logs, this doc |
-| `API_KEY` (client auth) | **Key Vault** secret `API_KEY` | the app (via env var) | GitHub, the repo, logs |
-| `PII_ENTITIES`, `PII_LANGUAGE`, `MIN_SCORE`, `MAX_TEXT_LENGTH`, `LOG_LEVEL`, `EXPOSE_DOCS` | **Key Vault** (same names — no mapping needed) | the app (via env var) | GitHub |
+| `CRYPTO_KEY` (AES-256 key material) | **Key Vault** secret `CRYPTO-KEY` | the app (via env var) | GitHub, the repo, logs, this doc |
+| `API_KEY` (client auth) | **Key Vault** secret `API-KEY` | the app (via env var) | GitHub, the repo, logs |
+| `PII_ENTITIES`, `PII_LANGUAGE`, `MIN_SCORE`, `MAX_TEXT_LENGTH`, `LOG_LEVEL`, `EXPOSE_DOCS` | **Key Vault** (`PII-ENTITIES`, `PII-LANGUAGE`, …) | the app (via env var) | GitHub |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | **GitHub** repo secrets | the Actions job (login) | — these are identifiers, not credentials |
 | `AZURE_RESOURCE_GROUP`, `AZURE_WEBAPP_NAME`, `AZURE_KEYVAULT_NAME` | **GitHub** repo secrets | the Actions job (targeting) | — these are names |
 | The OIDC trust itself | the web app's **managed identity** (federated credential) | Actions → Azure login | GitHub stores *nothing* for this |
 
 Notes:
 
-- **Key Vault secret names are the environment-variable names.** That is
-  deliberate: `app/config.py` reads `CRYPTO_KEY`, `API_KEY`, … and nothing in
-  the chain (CI, app settings, env) performs a rename or mapping, so there is
-  no place to get a mapping wrong.
+- **Key Vault secret names use hyphens, not underscores** (`CRYPTO-KEY`,
+  `API_KEY` → `API-KEY`) because Key Vault rejects underscores server-side
+  (`BadParameter`). `app/config.py` still reads `CRYPTO_KEY`, `API_KEY`, … —
+  the *app settings* keep the underscore names. The only mapping is inside the
+  deploy workflow (vault `X-Y` → env var `X_Y`); nothing else in the chain
+  sees a renamed name.
 - The six GitHub values are **not sensitive in a security sense** — they name
   things you own and could publish in a README. What they are *not* is
   credentials: with no client secret and no key, they cannot be used to sign

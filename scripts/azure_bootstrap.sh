@@ -33,8 +33,8 @@
 set -euo pipefail
 
 RG="${IG_RESOURCE_GROUP:-ig-azure-rg}"
-LOCATION="${IG_LOCATION:-eastus}"
-SKU="${IG_SKU:-S1}"
+LOCATION="${IG_LOCATION:-centralus}"
+SKU="${IG_SKU:-B1}"
 WEBAPP_NAME="${IG_WEBAPP_NAME:-ig-identityguard}"
 KV_NAME="${IG_KV_NAME:-ig-identityguard-kv}"
 
@@ -64,7 +64,7 @@ cmd_create_all() {
     log "  web app already exists — skipping creation"
   else
     az webapp create -g "$RG" -n "$WEBAPP_NAME" -p "$plan" \
-      --runtime-handler PYTHON --sku "$SKU" --assign-identity >/dev/null
+      --runtime "PYTHON|3.12" --assign-identity >/dev/null
     # App Service runs startup.sh (pip install + spaCy model + uvicorn)
     # on every (re)start instead of its default web server.
     az webapp config appsettings set -g "$RG" -n "$WEBAPP_NAME" \
@@ -75,21 +75,27 @@ cmd_create_all() {
   fi
 
   log "Key Vault: $KV_NAME (tenant-restricted, soft-delete + purge protection)"
-  if az keyvault show -g "$RG" --vault-name "$KV_NAME" >/dev/null 2>&1; then
+  if az keyvault show -g "$RG" --name "$KV_NAME" >/dev/null 2>&1; then
     log "  key vault already exists — skipping creation"
   else
-    az keyvault create -g "$RG" --vault-name "$KV_NAME" \
+    az keyvault create -g "$RG" --name "$KV_NAME" \
       --enable-soft-delete --enable-purge-protection \
       --tenant-id "$(TENANT_ID)" >/dev/null
   fi
 
   log "RBAC: 'Key Vault Secrets User' for CI client $IG_CI_CLIENT_ID"
   local kv_id
-  kv_id="$(az keyvault show -g "$RG" --vault-name "$KV_NAME" --query id -o tsv)"
+  kv_id="$(az keyvault show -g "$RG" --name "$KV_NAME" --query id -o tsv)"
   az role assignment create --assignee "$IG_CI_CLIENT_ID" \
     --role "Key Vault Secrets User" --scope "$kv_id" --description "Identity Guard CI reads vault secrets" || true
 
+  log "RBAC: 'App Service Contributor' for CI client $IG_CI_CLIENT_ID (deploy + app settings)"
+  az role assignment create --assignee "$IG_CI_CLIENT_ID" \
+    --role "App Service Contributor" --scope "$RG" \
+    --description "Identity Guard CI deploys code and manages app settings" || true
+
   log "create-all complete."
+
   cat <<EOF
 
 Next steps:
@@ -114,8 +120,14 @@ EOF
 # ----------------------------------------------------------------------- seed
 SECRET_NAMES=(CRYPTO_KEY API_KEY PII_ENTITIES PII_LANGUAGE MIN_SCORE MAX_TEXT_LENGTH LOG_LEVEL EXPOSE_DOCS)
 
+# Key Vault secret names allow only letters, digits and HYPHENS — underscores
+# are rejected server-side (BadParameter). So vault names are hyphenated
+# (CRYPTO_KEY -> CRYPTO-KEY) while App Service settings keep the underscore
+# names the app reads.
+vault_name() { printf '%s' "${1//_/-}"; }
+
 kv_set() { # name value
-  az keyvault secret set --vault-name "$KV_NAME" --name "$1" --value "$2" >/dev/null
+  az keyvault secret set --vault-name "$KV_NAME" --name "$(vault_name "$1")" --value "$2" >/dev/null
 }
 
 cmd_seed() {
@@ -151,7 +163,7 @@ cmd_seed() {
 
 NOTE: if API_KEY was generated (not copied from .env), the value is ONLY in
 Key Vault. Retrieve it for your API clients with:
-  az keyvault secret show --vault-name $KV_NAME --name API_KEY --query value -o tsv
+  az keyvault secret show --vault-name $KV_NAME --name API-KEY --query value -o tsv
 EOF
 }
 
@@ -174,7 +186,7 @@ EOF
       ;;
     api)
       local current new
-      current="$(az keyvault secret show --vault-name "$KV_NAME" --name API_KEY --query value -o tsv)"
+      current="$(az keyvault secret show --vault-name "$KV_NAME" --name API-KEY --query value -o tsv)"
       new="$(openssl rand -hex 32)"
       kv_set API_KEY "${current},${new}"
       log "Zero-downtime API key rotation: new key APPENDED to the comma-list."
@@ -182,9 +194,9 @@ EOF
   1. Trigger a deploy / restart so the app loads the 2-key list.
   2. Point your clients at the NEW key (read from Key Vault, last entry in
      the comma-list):
-       az keyvault secret show --vault-name $KV_NAME --name API_KEY --query value -o tsv
+       az keyvault secret show --vault-name $KV_NAME --name API-KEY --query value -o tsv
   3. When all clients are on the new key, remove the old one:
-       az keyvault secret set --vault-name $KV_NAME --name API_KEY --value <NEW_KEY_ONLY>
+       az keyvault secret set --vault-name $KV_NAME --name API-KEY --value <NEW_KEY_ONLY>
   4. Trigger a deploy / restart again.
 EOF
       ;;

@@ -80,7 +80,7 @@ If you need your API key later:
 
 ```bash
 az keyvault secret show --vault-name ig-identityguard-kv \
-  --name API_KEY --query value -o tsv
+  --name API-KEY --query value -o tsv
 ```
 
 ## Step 5 — Add 6 secrets to GitHub (IDs only, no credentials)
