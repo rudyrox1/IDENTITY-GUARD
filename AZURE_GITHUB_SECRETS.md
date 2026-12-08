@@ -68,7 +68,8 @@ Microsoft's own docs recommend for GitHub Actions:
   1. asks Azure for a token as the CI Entra
      app (the client id in your GitHub secrets)
   2. presents: issuer = https://token.actions.githubusercontent.com
-               subject = repo:OWNER/IDENTITY_GUARD:ref:refs/heads/main
+               subject = repo:owner@<owner-id>/REPO@<repo-id>:ref:refs/heads/main
+               (legacy repos: repo:OWNER/REPO:ref:refs/heads/main)
                                         │
                                         ▼
   Azure: "a federated credential on the
@@ -87,7 +88,9 @@ Properties that make this safe:
   granted to the identity — here, *reading secrets on one vault* and
   *managing one web app*.
 - **The trust is repo- and branch-scoped.** The federated credential subject
-  pins `repo:OWNER/REPO:ref:refs/heads/main`. A fork of your repo gets a
+  pins the exact `repo:…:ref:refs/heads/main` string (modern repos:
+  `repo:owner@<owner-id>/REPO@<repo-id>:ref:refs/heads/main`; legacy:
+  `repo:OWNER/REPO:ref:refs/heads/main`). A fork of your repo gets a
   different subject and cannot mint tokens. (If you ever allow PRs from forks
   to run this workflow, tighten the trigger to `pull_request_target` or limit
   the role.)
@@ -131,8 +134,12 @@ hosted runners have none). `Azure/login@v2` exchanges the GitHub token *as the
 client id*, so the federated credential must live on that app:
 
 ```bash
-IG_CI_CLIENT_ID=<client id> IG_REPO=OWNER/IDENTITY_GUARD \
+# The subject must match EXACTLY what your repo's runner presents.
+# A failed CI login (AADSTS700213) prints it — copy that string:
+IG_CI_CLIENT_ID=<client id> \
+IG_SUBJECT='repo:owner@<owner-id>/REPO@<repo-id>:ref:refs/heads/main' \
   bash scripts/azure_bootstrap.sh federate
+# (legacy name-only form: IG_REPO=OWNER/IDENTITY_GUARD)
 ```
 
 Under the hood (you must be the app's owner in the tenant), the script runs:
@@ -142,7 +149,8 @@ az ad app federated-credential create --id <CLIENT_ID> --parameters fic.json
 # fic.json:
 #   name      "ig-github-actions-main"
 #   issuer    "https://token.actions.githubusercontent.com"
-#   subject   "repo:OWNER/IDENTITY_GUARD:ref:refs/heads/main"  (upper case)
+#   subject   "repo:owner@<owner-id>/REPO@<repo-id>:ref:refs/heads/main"
+#             (legacy: "repo:OWNER/REPO:ref:refs/heads/main")
 #   audiences ["api://AzureADTokenExchange"]
 ```
 
@@ -260,7 +268,9 @@ Everything else (vault, app settings, deploy, smoke test) is identical.
 - [ ] Private repo, branch protection on `main`
 - [ ] Entra app `Identity Guard CI` exists, **no** client secret/certificate
 - [ ] Federated credential `ig-github-actions-main` on the **CI Entra app**
-      (client id), subject `repo:OWNER/REPO:ref:refs/heads/main` (upper case)
+      (client id), subject exactly as your runner presents it (modern:
+      `repo:owner@<owner-id>/REPO@<repo-id>:ref:refs/heads/main`; legacy:
+      `repo:OWNER/REPO:ref:refs/heads/main`)
 - [ ] RBAC: `Key Vault Secrets User` on the vault; web-app contributor on the
       resource group — scoped, not subscription-wide
 - [ ] Exactly 6 GitHub secrets, all IDs/names

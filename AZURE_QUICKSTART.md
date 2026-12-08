@@ -68,9 +68,14 @@ If the web app name is already taken, re-run with
 
 ```bash
 bash scripts/azure_bootstrap.sh seed          # 8 secrets into the vault
-# IG_REPO must be YOUR real GitHub repo (owner/name) — the script
-# upper-cases it into the federated subject:
-IG_REPO=OWNER/IDENTITY_GUARD bash scripts/azure_bootstrap.sh federate
+
+# federate: the subject must match EXACTLY what your repo's CI presents
+# (case-sensitive). Copy it from the AADSTS700213 CI login error — it
+# prints the "presented assertion subject", e.g.
+#   repo:rudyrox1@1234567/IDENTITY-GUARD@7654321:ref:refs/heads/main
+# (modern GitHub repos embed the numeric owner/repo ids):
+IG_SUBJECT='repo:owner@<owner-id>/REPO@<repo-id>:ref:refs/heads/main' \
+  bash scripts/azure_bootstrap.sh federate
 ```
 
 - `seed` reads your local `.env` if it exists (so your local `CRYPTO_KEY`
@@ -78,6 +83,12 @@ IG_REPO=OWNER/IDENTITY_GUARD bash scripts/azure_bootstrap.sh federate
 - `federate` registers your repo's GitHub Actions issuer/subject as a
   federated credential **on the CI Entra app from Step 2** — this is what
   lets CI log in to Azure without any secret.
+- Repos whose runner tokens use the legacy name-only subject can use
+  `IG_REPO=OWNER/IDENTITY_GUARD` instead. If login fails with
+  `AADSTS700213`, the error prints the exact subject — delete the old
+  credential (`az ad app federated-credential delete --id <client id>
+  --name ig-github-actions-main`) and re-run `federate` with
+  `IG_SUBJECT=<that string>`.
 
 If you need your API key later:
 
@@ -148,4 +159,8 @@ bash scripts/azure_bootstrap.sh destroy         # delete everything
   workflow and check the "Push Key Vault values" step.
 - **RBAC error in the CI log** → `create-all` assigns `Key Vault Secrets
   User`; re-run it.
+- **`AADSTS700213` in the login step** → the federated credential's subject
+  doesn't match what GitHub presents (AAD matches exactly). The error
+  prints the right one — delete the old credential and re-run `federate`
+  with `IG_SUBJECT=<that string>` (see Step 4).
 - Full table: [AZURE_DEPLOYMENT.md §13](AZURE_DEPLOYMENT.md).

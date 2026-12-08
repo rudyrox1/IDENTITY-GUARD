@@ -125,8 +125,13 @@ re-run with `IG_WEBAPP_NAME=ig-identityguard-XXXX`.
 # from the project dir (reads .env if present, generates otherwise):
 bash scripts/azure_bootstrap.sh seed
 
-# register the GitHub runner issuer (OIDC) for your repo:
-IG_REPO=OWNER/IDENTITY_GUARD bash scripts/azure_bootstrap.sh federate
+# Register the GitHub Actions OIDC trust on the CI app. The subject must
+# match EXACTLY what your repo's runner presents — for most repos today
+# that is the @id form, e.g.
+#   repo:rudyrox1@1234567/IDENTITY-GUARD@7654321:ref:refs/heads/main
+# A failed CI login (AADSTS700213) prints the exact presented subject — copy it:
+IG_SUBJECT='<exact subject>' bash scripts/azure_bootstrap.sh federate
+# (legacy name-only form: IG_REPO=OWNER/IDENTITY_GUARD)
 ```
 
 After `seed`, all 8 secrets exist in the vault. Key Vault forbids
@@ -231,6 +236,7 @@ bash scripts/azure_bootstrap.sh destroy      # deletes the resource group
 | 401 on every call | `API_KEY` app setting is empty or the header is wrong (`X-API-Key` or `Authorization: Bearer`). |
 | `The client ... does not have permission to perform action 'Microsoft.KeyVault/vaults/secrets/read'` | RBAC role missing — `create-all` (or add `Key Vault Secrets User` on the vault for the CI client). |
 | Deployment stuck, app never healthy | Portal → *App Service → Diagnostics → Console* shows the `startup.sh` phases; a pip failure prints its own traceback. |
+| `AADSTS700213 … presented assertion subject` in the login step | The federated credential's subject doesn't match what GitHub presents (AAD matches exactly). The error prints the correct subject — delete the FIC (`az ad app federated-credential delete --id <client id> --name ig-github-actions-main`) and re-run `federate` with `IG_SUBJECT=<that string>`. |
 | Cold start after idle | Free/Basic plans can throttle; on B1/S1 check *Scale out* and the plan's CPU% (100% sustained → step up a tier). |
 
 ## 14. New files introduced by this deployment

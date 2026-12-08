@@ -26,7 +26,9 @@
 #   IG_KV_NAME          default: ig-identityguard-kv
 #   IG_CI_CLIENT_ID     Entra app (client) id used by GitHub Actions —
 #                       REQUIRED for create-all / rotate / federate
-#   IG_REPO             OWNER/REPO — REQUIRED for federate
+#   IG_SUBJECT          exact federated subject (PREFERRED for federate) —
+#                       copy it from the AADSTS700213 CI error; overrides IG_REPO
+#   IG_REPO             OWNER/REPO — legacy subject form for federate
 #
 # See AZURE_DEPLOYMENT.md (procedure) and AZURE_GITHUB_SECRETS.md (why this
 # way keeps GitHub free of any Azure secret).
@@ -223,15 +225,38 @@ fic_list() {
 
 cmd_federate() {
   need_az; need_login; need_client
-  [[ -n "${IG_REPO:-}" ]] || die "Set IG_REPO=OWNER/REPO (e.g. IG_REPO=rudyrox1/IDENTITY-GUARD)"
+  # The subject must match EXACTLY what GitHub presents (AAD exact-matches;
+  # on mismatch CI fails with AADSTS700213). Many repos now get GitHub's
+  # default format:
+  #   repo:owner@<owner-id>/REPO@<repo-id>:ref:refs/heads/main
+  # (lower-case owner + numeric IDs) — the legacy "repo:OWNER/REPO:ref:..."
+  # form does NOT match those repos. The AADSTS700213 error shows the exact
+  # presented subject; copy it into IG_SUBJECT.
+  [[ -n "${IG_SUBJECT:-}" || -n "${IG_REPO:-}" ]] || \
+    die "Set IG_SUBJECT=<exact subject from the CI error> (or IG_REPO=OWNER/REPO for the legacy subject form)."
   local issuer="https://token.actions.githubusercontent.com"
-  local subject="repo:$(echo "$IG_REPO" | tr '[:lower:]' '[:upper:]'):ref:refs/heads/main"
+  local subject="${IG_SUBJECT:-repo:$(echo "$IG_REPO" | tr '[:lower:]' '[:upper:]'):ref:refs/heads/main}"
   log "Federated credential on CI app $IG_CI_CLIENT_ID — subject: $subject"
-  if fic_list | awk -F'\t' -v n="$FIC_NAME" '$1 == n { found = 1 } END { exit found ? 0 : 1 }'; then
-    log "'$FIC_NAME' already exists on the app — nothing to do."
-  else
-    local params
-    params="$(mktemp)"
+  local existing
+  existing="$(fic_list | awk -F'\t' -v n="$FIC_NAME" '$1 == n { print $2; exit }')"
+  if [[ -n "$existing" ]]; then
+    if [[ "$existing" == "$subject" ]]; then
+      log "'$FIC_NAME' already exists with the correct subject — nothing to do."
+      return 0
+    fi
+    die "'$FIC_NAME' exists with a DIFFERENT subject:
+  registered: $existing
+  needed:     $subject
+FIC subjects are immutable — delete the old one first, then re-run federate.
+Note: delete takes the credential's GUID, not its name:
+  1) az ad app federated-credential list --id $IG_CI_CLIENT_ID \
+       --query \"[?name=='$FIC_NAME'].id\" -o tsv      # copy the GUID it prints
+  2) az ad app federated-credential delete --id $IG_CI_CLIENT_ID \
+       --federated-credential-id <that GUID>
+  3) re-run: IG_SUBJECT='$subject' bash scripts/azure_bootstrap.sh federate"
+  fi
+  local params
+  params="$(mktemp)"
     cat > "$params" <<EOF
 {"name": "$FIC_NAME",
  "issuer": "$issuer",
@@ -239,17 +264,17 @@ cmd_federate() {
  "description": "Identity Guard - GitHub Actions OIDC, branch main",
  "audiences": ["api://AzureADTokenExchange"]}
 EOF
-    if ! az ad app federated-credential create --id "$IG_CI_CLIENT_ID" \
-        --parameters "$params"; then
-      rm -f "$params"
-      die "Could not create the federated credential. You must OWN app '$IG_CI_CLIENT_ID' in the tenant from 'az account show'. Portal fallback: App registrations -> your app -> Certificates & secrets -> Federated credentials -> Add credential (scenario 'GitHub actions deploying Azure resources', Branch = main)."
-    fi
+  if ! az ad app federated-credential create --id "$IG_CI_CLIENT_ID" \
+      --parameters "$params"; then
     rm -f "$params"
+    die "Could not create the federated credential. You must OWN app '$IG_CI_CLIENT_ID' in the tenant from 'az account show'. Portal fallback: App registrations -> your app -> Certificates, keys & secrets -> Federated credentials -> Add credential (scenario 'GitHub actions deploying Azure resources', Branch = main)."
   fi
+  rm -f "$params"
   log "federate complete."
   cat <<EOF
-GitHub can now mint tokens for $IG_REPO (branch main) as the CI Entra app
-($IG_CI_CLIENT_ID) — no client secret anywhere.
+GitHub can now mint tokens for branch main
+(subject: $subject) as the CI Entra app ($IG_CI_CLIENT_ID) —
+no client secret anywhere.
 Verify:  bash scripts/azure_bootstrap.sh status
 Next:    add the 6 GitHub repo secrets listed in 'create-all complete'.
 EOF
