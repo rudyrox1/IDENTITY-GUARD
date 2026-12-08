@@ -21,6 +21,9 @@
 # =============================================================================
 name: Azure App Service deploy (Identity Guard)
 
+permissions:
+  id-token: write
+  contents: read
 on:
   push:
     branches: [main]
@@ -101,7 +104,7 @@ jobs:
       #    startup.sh at the repo root is picked up by App Service and runs
       #    pip install + spacy model (cached) + uvicorn.
       - name: Deploy to App Service (zip deploy)
-        uses: Azure/webapps@v2
+        uses: Azure/webapps-deploy@v2
         with:
           app-name: ${{ secrets.AZURE_WEBAPP_NAME }}
           resource-group: ${{ secrets.AZURE_RESOURCE_GROUP }}
