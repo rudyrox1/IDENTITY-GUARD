@@ -86,8 +86,10 @@ IG_SUBJECT='repo:owner@<owner-id>/REPO@<repo-id>:ref:refs/heads/main' \
 - Repos whose runner tokens use the legacy name-only subject can use
   `IG_REPO=OWNER/IDENTITY_GUARD` instead. If login fails with
   `AADSTS700213`, the error prints the exact subject — delete the old
-  credential (`az ad app federated-credential delete --id <client id>
-  --name ig-github-actions-main`) and re-run `federate` with
+  credential **by GUID** (`az ad app federated-credential list --id <client id>
+  --query "[?name=='ig-github-actions-main'].id" -o tsv`, then
+  `az ad app federated-credential delete --id <client id>
+  --federated-credential-id <that GUID>`) and re-run `federate` with
   `IG_SUBJECT=<that string>`.
 
 If you need your API key later:

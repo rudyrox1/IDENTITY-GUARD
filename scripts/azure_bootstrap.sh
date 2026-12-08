@@ -90,12 +90,14 @@ cmd_create_all() {
   local kv_id
   kv_id="$(az keyvault show -g "$RG" --name "$KV_NAME" --query id -o tsv)"
   az role assignment create --assignee "$IG_CI_CLIENT_ID" \
-    --role "Key Vault Secrets User" --scope "$kv_id" --description "Identity Guard CI reads vault secrets" || true
+    --role "Key Vault Secrets User" --scope "$kv_id" --description "Identity Guard CI reads vault secrets" \
+    || log "  WARNING: 'Key Vault Secrets User' assignment failed — CI will die at the Key Vault read step. Re-run create-all or assign the role manually."
 
   log "RBAC: 'App Service Contributor' for CI client $IG_CI_CLIENT_ID (deploy + app settings)"
   az role assignment create --assignee "$IG_CI_CLIENT_ID" \
     --role "App Service Contributor" --scope "$RG" \
-    --description "Identity Guard CI deploys code and manages app settings" || true
+    --description "Identity Guard CI deploys code and manages app settings" \
+    || log "  WARNING: 'App Service Contributor' assignment failed — CI will die at 'Push Key Vault values' (AuthorizationFailed on Microsoft.Web/sites/config). Re-run create-all or assign the role manually."
 
   log "create-all complete."
 
