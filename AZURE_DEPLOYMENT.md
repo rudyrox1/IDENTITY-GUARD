@@ -42,7 +42,7 @@ settings → environment variables → `app/config.py`**. The app never reads a
 | Concern | Local (Docker Compose) | Azure (this doc) |
 |---|---|---|
 | Runtime | container built from `Dockerfile` | App Service Linux, Python 3.12 |
-| Startup | compose `up` | `startup.sh` (pip install → spaCy model → uvicorn) |
+| Startup | compose `up` | Oryx default detection: root `wsgi.py` → gunicorn + uvicorn worker (`startup.sh` as fallback path) |
 | Secrets | `.env` file on the host | Key Vault → app settings (env vars) |
 | Deploy | `docker compose up -d --build` | push to `main` → GitHub Actions zip-deploy |
 | Health | compose healthcheck | `GET /health` + CI smoke test |
@@ -164,9 +164,11 @@ this design and the client-secret fallback (not recommended).
   `push` to `main` and on manual **Run workflow**.
 - Watch the run: **login → read Key Vault → push app settings → zip-deploy →
   smoke test**.
-- **First boot is slow** — `startup.sh` downloads `en_core_web_lg` (~560 MB) on
-  the first start. The CI smoke test polls `/health` for up to ~12 minutes.
-  Subsequent restarts are fast (model cached on the site filesystem).
+- **First boot is slow** — the spaCy model `en_core_web_lg` (~560 MB) is
+  downloaded once on the first start (logged by `wsgi.py` / `startup.sh` as
+  `==> downloading spaCy model ...`). The CI smoke test polls `/health` for
+  up to ~12 minutes. Subsequent restarts are fast (model cached on the site
+  filesystem).
 
 ## 11. Step 7 — Verify
 
@@ -231,7 +233,7 @@ bash scripts/azure_bootstrap.sh destroy      # deletes the resource group
 
 | Symptom | Likely cause / fix |
 |---|---|
-| Site shows the Azure welcome page (`hostingstart…`, `Server: gunicorn`), `/health` never comes up | App Service fell back to its default app: either `WEBSITE_STARTUP_FILE` was never on the app, or `startup.sh` errored — App Service **silently swallows** startup errors. The workflow now sets `WEBSITE_STARTUP_FILE=startup.sh` + `PYTHON_VERSION=3.12` on every deploy; verify with `az webapp config appsettings list -g ig-azure-rg -n ig-identityguard --query "[].name" -o tsv`, and read the *Log stream* (portal) for `==> Identity Guard boot` and the phase that dies (`/tmp/ig-boot.log` keeps a copy). If `python -m spacy download` fails on a B1 it may be the site disk quota — step up to S1 or use `en_core_web_sm`. |
+| Site shows the Azure welcome page (`hostingstart…`, `Server: gunicorn`), `/health` never comes up | App Service fell back to its default welcome app. **Proven root cause:** Oryx ran its *default* framework detection (not `startup.sh`), and with no detectable root entry file it fell back to the built-in sample app — App Service **silently swallows** this. **Fix in place:** a root `wsgi.py` is Oryx's "Flask detector" trigger (`gunicorn wsgi:app`), `gunicorn.conf.py` makes the workers ASGI (`uvicorn.workers.UvicornWorker`, `workers=1`), and the app setting `PYTHON_USE_GUNICORN_CONFIG_FROM_PATH=/home/site/wwwroot/gunicorn.conf.py` (re-set by the workflow on every deploy) makes Oryx pass it to gunicorn as `-c`; gunicorn also auto-discovers `gunicorn.conf.py` in the app root as a second path. To diagnose a repeat: portal *Log stream* should show either `==> spaCy model ...` (the `wsgi.py` path) or `==> Identity Guard boot` (the `startup.sh` path) — if neither appears, the site never imported our code; check `az webapp config appsettings list -g ig-azure-rg -n ig-identityguard --query "[].name" -o tsv` for `WEBSITE_STARTUP_FILE`, `PYTHON_USE_GUNICORN_CONFIG_FROM_PATH`, `PYTHON_VERSION`. If `python -m spacy download` fails on a B1 it may be the site disk quota — step up to S1 or use `en_core_web_sm`. |
 | 503 / timeout on first call | First boot downloading the spaCy model — wait; `startup.sh` logs each phase. Check *Console* logs in the portal. |
 | `Missing required environment variable 'CRYPTO_KEY'` | App settings not pushed — run the workflow again, or check the `Push Key Vault values` step for RBAC errors. |
 | 401 on every call | `API_KEY` app setting is empty or the header is wrong (`X-API-Key` or `Authorization: Bearer`). |
@@ -245,7 +247,9 @@ bash scripts/azure_bootstrap.sh destroy      # deletes the resource group
 
 | File | Purpose |
 |---|---|
-| `startup.sh` | App Service startup: pip install → spaCy model (cached) → uvicorn on `$PORT` |
+| `wsgi.py` | Oryx detection target (root `wsgi.py` → `gunicorn wsgi:app`); pre-downloads the spaCy model, then exposes the FastAPI app |
+| `gunicorn.conf.py` | Worker class `uvicorn.workers.UvicornWorker` (ASGI) + `workers=1`; loaded via `PYTHON_USE_GUNICORN_CONFIG_FROM_PATH` (or cwd auto-discovery) |
+| `startup.sh` | Alternative boot path (`WEBSITE_STARTUP_FILE`): pip install → spaCy model (cached) → uvicorn on `$PORT` |
 | `.github/workflows/azure-appservice-deploy.yml` | OIDC login → Key Vault → app settings → zip deploy → smoke test |
 | `scripts/azure_bootstrap.sh` | `create-all` / `seed` / `rotate` / `federate` / `status` / `destroy` |
 | `AZURE_DEPLOYMENT.md` | this procedure |

@@ -1,8 +1,10 @@
 # Identity Guard — Azure Quickstart (simple guide)
 
 Everything below is backed by code already in this repo:
-`scripts/azure_bootstrap.sh` (provisioning), `startup.sh` (app boot), and
-`.github/workflows/azure-appservice-deploy.yml` (deploy + smoke test).
+`scripts/azure_bootstrap.sh` (provisioning), `wsgi.py` + `gunicorn.conf.py`
+(app boot on App Service — gunicorn/uvicorn), `startup.sh` (alternate boot
+path), and `.github/workflows/azure-appservice-deploy.yml` (deploy + smoke
+test).
 
 The full detailed procedure (troubleshooting, rotation runbook, threat model)
 is in [AZURE_DEPLOYMENT.md](AZURE_DEPLOYMENT.md) and
@@ -27,7 +29,8 @@ cd IDENTITY_GUARD
 git init
 git add .gitignore README.md .env.example app/ requirements.txt \
         docker-compose.yml Dockerfile .github/ scripts/ \
-        startup.sh API.md INSTALLATION.md USER_GUIDE.md ADMIN_OPS.md \
+        startup.sh wsgi.py gunicorn.conf.py \
+        API.md INSTALLATION.md USER_GUIDE.md ADMIN_OPS.md \
         AZURE_DEPLOYMENT.md AZURE_GITHUB_SECRETS.md AZURE_QUICKSTART.md
 # .env is NOT added — it holds live secrets and is gitignored
 git commit -m "Identity Guard: app + Azure deployment package"
@@ -122,9 +125,10 @@ The workflow runs automatically on push to `main` (or click
 
 > login → read Key Vault → push app settings → zip deploy → smoke test
 
-**The first run is slow (~10 min):** `startup.sh` downloads the spaCy model
-once (~560 MB). A **green run = a working app** — it already did an
-encrypt/decrypt round-trip against the live URL.
+**The first run is slow (~10 min):** the app downloads the spaCy model once
+(~560 MB, logged as `==> downloading spaCy model ...`). A **green run = a
+working app** — it already did an encrypt/decrypt round-trip against the live
+URL.
 
 Your public endpoint: `https://ig-identityguard.azurewebsites.net`
 
@@ -155,8 +159,15 @@ bash scripts/azure_bootstrap.sh destroy         # delete everything
 
 ## Something went wrong?
 
-- **503 on first call** → normal; model still downloading. Portal → *Console*
-  logs show the `startup.sh` phases.
+- **503 on first call** → normal; model still downloading. Portal → *Log
+  stream* shows `==> downloading spaCy model ...` (or the `startup.sh`
+  phases).
+- **Site shows the Azure welcome page** → the app never booted (App Service
+  swallowed a startup error). The *Log stream* must show `==> spaCy model ...`
+  (wsgi.py path) or `==> Identity Guard boot` (startup.sh path); if neither
+  appears, re-check the app settings
+  (`WEBSITE_STARTUP_FILE`, `PYTHON_USE_GUNICORN_CONFIG_FROM_PATH`,
+  `PYTHON_VERSION`) and see [AZURE_DEPLOYMENT.md §13](AZURE_DEPLOYMENT.md).
 - **401 on every call** → `API_KEY` app setting missing/empty — re-run the
   workflow and check the "Push Key Vault values" step.
 - **RBAC error in the CI log** → `create-all` assigns `Key Vault Secrets

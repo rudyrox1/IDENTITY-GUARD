@@ -103,6 +103,7 @@ jobs:
               "LOG_LEVEL=$LOG_LEVEL" \
               "EXPOSE_DOCS=$EXPOSE_DOCS" \
               "WEBSITE_STARTUP_FILE=startup.sh" \
+              "PYTHON_USE_GUNICORN_CONFIG_FROM_PATH=/home/site/wwwroot/gunicorn.conf.py" \
               "PYTHON_VERSION=3.12"
 
       # 4) Deploy the code from this repo (zip package — no Docker image).
