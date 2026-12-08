@@ -93,11 +93,15 @@ cmd_create_all() {
     --role "Key Vault Secrets User" --scope "$kv_id" --description "Identity Guard CI reads vault secrets" \
     || log "  WARNING: 'Key Vault Secrets User' assignment failed — CI will die at the Key Vault read step. Re-run create-all or assign the role manually."
 
-  log "RBAC: 'App Service Contributor' for CI client $IG_CI_CLIENT_ID (deploy + app settings)"
+  log "RBAC: 'Contributor' for CI client $IG_CI_CLIENT_ID (deploy + app settings)"
+  # Plain 'Contributor' on the resource group is used on purpose: it covers
+  # everything CI needs on the web app (app settings + zip deploy) and is the
+  # role reliably visible in the portal picker. 'App Service Contributor'
+  # would be the narrower alternative if it is available in your portal.
   az role assignment create --assignee "$IG_CI_CLIENT_ID" \
-    --role "App Service Contributor" --scope "$RG" \
+    --role "Contributor" --scope "$RG" \
     --description "Identity Guard CI deploys code and manages app settings" \
-    || log "  WARNING: 'App Service Contributor' assignment failed — CI will die at 'Push Key Vault values' (AuthorizationFailed on Microsoft.Web/sites/config). Re-run create-all or assign the role manually."
+    || log "  WARNING: 'Contributor' assignment failed — CI will die at 'Push Key Vault values' (AuthorizationFailed on Microsoft.Web/sites/config). Re-run create-all or assign the role manually."
 
   log "create-all complete."
 

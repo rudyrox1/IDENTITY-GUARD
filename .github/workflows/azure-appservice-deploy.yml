@@ -84,6 +84,9 @@ jobs:
       #    by the deploy already sees the current values. The underscored
       #    names below are App Service setting names — the app reads them
       #    as env vars; only the Key Vault names were hyphenated.
+      #    WEBSITE_STARTUP_FILE + PYTHON_VERSION are re-set on EVERY deploy
+      #    (idempotent): without them App Service serves its welcome page
+      #    instead of running startup.sh.
       - name: Push Key Vault values as App Service settings
         shell: bash
         run: |
@@ -98,7 +101,9 @@ jobs:
               "MIN_SCORE=$MIN_SCORE" \
               "MAX_TEXT_LENGTH=$MAX_TEXT_LENGTH" \
               "LOG_LEVEL=$LOG_LEVEL" \
-              "EXPOSE_DOCS=$EXPOSE_DOCS"
+              "EXPOSE_DOCS=$EXPOSE_DOCS" \
+              "WEBSITE_STARTUP_FILE=startup.sh" \
+              "PYTHON_VERSION=3.12"
 
       # 4) Deploy the code from this repo (zip package — no Docker image).
       #    startup.sh at the repo root is picked up by App Service and runs
