@@ -35,7 +35,7 @@ The design below is the answer to each row.
 | `PII_ENTITIES`, `PII_LANGUAGE`, `MIN_SCORE`, `MAX_TEXT_LENGTH`, `LOG_LEVEL`, `EXPOSE_DOCS` | **Key Vault** (`PII-ENTITIES`, `PII-LANGUAGE`, …) | the app (via env var) | GitHub |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | **GitHub** repo secrets | the Actions job (login) | — these are identifiers, not credentials |
 | `AZURE_RESOURCE_GROUP`, `AZURE_WEBAPP_NAME`, `AZURE_KEYVAULT_NAME` | **GitHub** repo secrets | the Actions job (targeting) | — these are names |
-| The OIDC trust itself | the web app's **managed identity** (federated credential) | Actions → Azure login | GitHub stores *nothing* for this |
+| The OIDC trust itself | the **CI Entra app** (federated credential registered on the app) | Actions → Azure login | GitHub stores *nothing* for this |
 
 Notes:
 
@@ -65,14 +65,14 @@ Microsoft's own docs recommend for GitHub Actions:
 ```
   GitHub Actions runner                          Azure (Entra ID)
   ───────────────────                             ────────────────
-  1. asks Azure for a token for the web app's
-     managed identity
+  1. asks Azure for a token as the CI Entra
+     app (the client id in your GitHub secrets)
   2. presents: issuer = https://token.actions.githubusercontent.com
                subject = repo:OWNER/IDENTITY_GUARD:ref:refs/heads/main
                                         │
                                         ▼
-  Azure: "a federated credential on identity
-  ig-identityguard matches issuer+subject"
+  Azure: "a federated credential on the
+  CI app matches issuer+subject"
                                         │
                                         ▼
   3. returns a ~1-hour Azure AD token to the job
@@ -126,14 +126,31 @@ Properties that make this safe:
 
 ### 4.3 Create the federated credential
 
+The trust is attached to the **Entra app** — not a managed identity (GitHub's
+hosted runners have none). `Azure/login@v2` exchanges the GitHub token *as the
+client id*, so the federated credential must live on that app:
+
 ```bash
-az identity federated-credential create \
-  --name "ig-github-actions-main" \
-  --identity ig-identityguard \
-  --issuer "https://token.actions.githubusercontent.com" \
-  --subject "repo:OWNER/IDENTITY_GUARD:ref:refs/heads/main"
-# or: IG_REPO=OWNER/IDENTITY_GUARD bash scripts/azure_bootstrap.sh federate
+IG_CI_CLIENT_ID=<client id> IG_REPO=OWNER/IDENTITY_GUARD \
+  bash scripts/azure_bootstrap.sh federate
 ```
+
+Under the hood (you must be the app's owner in the tenant), the script runs:
+
+```bash
+az ad app federated-credential create --id <CLIENT_ID> --parameters fic.json
+# fic.json:
+#   name      "ig-github-actions-main"
+#   issuer    "https://token.actions.githubusercontent.com"
+#   subject   "repo:OWNER/IDENTITY_GUARD:ref:refs/heads/main"  (upper case)
+#   audiences ["api://AzureADTokenExchange"]
+```
+
+> **Wrong-object pitfall:** guides that show
+> `az identity federated-credential create --identity <web app>` are targeting
+> a *managed identity* — that credential can never match, because the CI token
+> exchange is performed as the **app**, not as the identity. Use the
+> `az ad app federated-credential` command group (or the script) instead.
 
 ### 4.4 Add the six GitHub secrets
 
@@ -177,14 +194,16 @@ role to the vault's resource id, not the subscription.
   workflow with `environment: production`. You then get a mandatory review
   step and per-environment scoping.
 - **Secrets never appear in logs** — GitHub auto-masks repo secrets in logs.
-  **Key Vault values are different**: the `Azure/KeyVault@v2` action injects
-  them as *job environment variables*, and GitHub does **not** mask those.
-  The discipline is in the workflow: never `echo` them, never interpolate them
-  into `run:` text unquoted, never pass them to third-party actions. Our
-  workflow only uses them server-side (app-settings push, `X-API-Key` header).
-- **Pin action versions** (`Azure/login@v2`, `Azure/KeyVault@v2`,
-  `Azure/webapps@v2`, `actions/checkout@v4`) and use **`ID_TOKEN`-only**
-  login — no `creds` block. (All true of the shipped workflow.)
+  **Key Vault values are different**: the workflow reads them with
+  `az keyvault secret show` into *job environment variables* (`GITHUB_ENV`),
+  and GitHub does **not** mask those. The discipline is in the workflow:
+  never `echo` them, never interpolate them into `run:` text unquoted, never
+  pass them to third-party actions. Our workflow only uses them server-side
+  (the `az webapp config appsettings set` push, the smoke test's
+  `X-API-Key` header).
+- **Pin action versions** (`Azure/login@v2`, `Azure/webapps@v2`,
+  `actions/checkout@v4`) and use **federated (ID-token-only)** login — no
+  `creds` block, no client secret. (All true of the shipped workflow.)
 - **Audit**: GitHub *Settings → Audit log* for secret access; Azure
   *Microsoft keyvault/secrets/read* in the Activity log for who read what.
   Enable the vault's **diagnostic setting** → *Diagnostic settings → add* →
@@ -240,8 +259,8 @@ Everything else (vault, app settings, deploy, smoke test) is identical.
 - [ ] `.env` gitignored; `git status --ignored` confirms it
 - [ ] Private repo, branch protection on `main`
 - [ ] Entra app `Identity Guard CI` exists, **no** client secret/certificate
-- [ ] Federated credential `ig-github-actions-main` on the web app identity,
-      subject `repo:OWNER/REPO:ref:refs/heads/main`
+- [ ] Federated credential `ig-github-actions-main` on the **CI Entra app**
+      (client id), subject `repo:OWNER/REPO:ref:refs/heads/main` (upper case)
 - [ ] RBAC: `Key Vault Secrets User` on the vault; web-app contributor on the
       resource group — scoped, not subscription-wide
 - [ ] Exactly 6 GitHub secrets, all IDs/names

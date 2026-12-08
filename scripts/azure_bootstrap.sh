@@ -8,11 +8,12 @@
 #
 # Subcommands
 #   create-all          Resource group + App Service plan + web app + Key Vault
-#                       + RBAC for the CI client + (optional) OIDC federation.
+#                       + RBAC for the CI client.
 #   seed                Put the 8 runtime secrets into Key Vault (from .env
 #                       if present, otherwise generated).
 #   rotate <crypto|api> Rotate a key in Key Vault (api = zero-downtime append).
-#   federate            Create the GitHub Actions OIDC federated credential.
+#   federate            Create the GitHub Actions OIDC federated credential
+#                       on the CI Entra app (IG_CI_CLIENT_ID).
 #   status              Show the state of the deployment.
 #   destroy             Delete everything (including Key Vault).
 #
@@ -205,24 +206,52 @@ EOF
 }
 
 # ------------------------------------------------------------------- federate
+# The trust must live on the CI Entra APP (IG_CI_CLIENT_ID): Azure/login@v2
+# exchanges GitHub's OIDC token as that app (client_id), so the federated
+# credential is registered on the app — NOT on a managed identity (GitHub's
+# hosted runners don't have one, and `az identity federated-credential`
+# can only target managed identities anyway).
+# `az ad app federated-credential` is the supported command for apps; its
+# --id accepts the client id directly (no object-id lookup needed).
+FIC_NAME="ig-github-actions-main"
+
+# name<TAB>subject for each federated credential on the CI app
+fic_list() {
+  az ad app federated-credential list --id "$IG_CI_CLIENT_ID" \
+    --query "[].{name:name,subject:subject}" -o tsv 2>/dev/null || true
+}
+
 cmd_federate() {
   need_az; need_login; need_client
-  [[ -n "${IG_REPO:-}" ]] || die "Set IG_REPO=OWNER/REPO (e.g. IG_REPO=rudyrox1/identity-guard)"
-  local repo_issuer="https://token.actions.githubusercontent.com"
-  local subject
-  subject="repo:$(echo "$IG_REPO" | tr '[:lower:]' '[:upper:]'):ref:refs/heads/main"
-  log "Creating OIDC federated credential on web app identity: $WEBAPP_NAME"
-  az identity federated-credential create \
-    --name "ig-github-actions-main" \
-    --identity "$WEBAPP_NAME" \
-    --issuer "$repo_issuer" \
-    --subject "$subject" >/dev/null
+  [[ -n "${IG_REPO:-}" ]] || die "Set IG_REPO=OWNER/REPO (e.g. IG_REPO=rudyrox1/IDENTITY-GUARD)"
+  local issuer="https://token.actions.githubusercontent.com"
+  local subject="repo:$(echo "$IG_REPO" | tr '[:lower:]' '[:upper:]'):ref:refs/heads/main"
+  log "Federated credential on CI app $IG_CI_CLIENT_ID — subject: $subject"
+  if fic_list | awk -F'\t' -v n="$FIC_NAME" '$1 == n { found = 1 } END { exit found ? 0 : 1 }'; then
+    log "'$FIC_NAME' already exists on the app — nothing to do."
+  else
+    local params
+    params="$(mktemp)"
+    cat > "$params" <<EOF
+{"name": "$FIC_NAME",
+ "issuer": "$issuer",
+ "subject": "$subject",
+ "description": "Identity Guard - GitHub Actions OIDC, branch main",
+ "audiences": ["api://AzureADTokenExchange"]}
+EOF
+    if ! az ad app federated-credential create --id "$IG_CI_CLIENT_ID" \
+        --parameters "$params"; then
+      rm -f "$params"
+      die "Could not create the federated credential. You must OWN app '$IG_CI_CLIENT_ID' in the tenant from 'az account show'. Portal fallback: App registrations -> your app -> Certificates & secrets -> Federated credentials -> Add credential (scenario 'GitHub actions deploying Azure resources', Branch = main)."
+    fi
+    rm -f "$params"
+  fi
   log "federate complete."
   cat <<EOF
-GitHub can now mint tokens for $IG_REPO (branch main) as the web app's
-identity — no client secret anywhere. Verify:
-  az identity federated-credential list --identity $WEBAPP_NAME
-Now add the 6 GitHub repo secrets listed in 'create-all complete' output.
+GitHub can now mint tokens for $IG_REPO (branch main) as the CI Entra app
+($IG_CI_CLIENT_ID) — no client secret anywhere.
+Verify:  bash scripts/azure_bootstrap.sh status
+Next:    add the 6 GitHub repo secrets listed in 'create-all complete'.
 EOF
 }
 
@@ -238,9 +267,12 @@ cmd_status() {
   fi
   log "Key Vault $KV_NAME secrets:"
   az keyvault secret list --vault-name "$KV_NAME" --query "[].name" -o table 2>/dev/null || true
-  log "Federated credentials on $WEBAPP_NAME:"
-  az identity federated-credential list --identity "$WEBAPP_NAME" \
-    --query "[].{name:name,subject:subject}" -o table 2>/dev/null || true
+  if [[ -n "${IG_CI_CLIENT_ID:-}" ]]; then
+    log "Federated credentials on CI app $IG_CI_CLIENT_ID:"
+    fic_list
+  else
+    log "Federated credentials: set IG_CI_CLIENT_ID to list the CI app's."
+  fi
 }
 
 # -------------------------------------------------------------------- destroy

@@ -98,8 +98,9 @@ not. **`.env` must never be committed.**
 3. Grant it the right to read secrets (the bootstrap script does this, but you
    can also do it in the portal: *Key Vault → Identity → add `Key Vault
    Secrets User` on the vault).
-4. Register the GitHub Actions runner as a trusted issuer — the bootstrap
-   script does this in one command (step 8).
+4. The GitHub Actions OIDC trust (federated credential) is registered on
+   **this app** — not on a managed identity. The bootstrap script does it in
+   one command: `federate` (Step 4 below).
 
 ## 7. Step 3 — Provision Azure (one command)
 

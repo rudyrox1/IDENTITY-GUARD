@@ -68,13 +68,16 @@ If the web app name is already taken, re-run with
 
 ```bash
 bash scripts/azure_bootstrap.sh seed          # 8 secrets into the vault
+# IG_REPO must be YOUR real GitHub repo (owner/name) — the script
+# upper-cases it into the federated subject:
 IG_REPO=OWNER/IDENTITY_GUARD bash scripts/azure_bootstrap.sh federate
 ```
 
 - `seed` reads your local `.env` if it exists (so your local `CRYPTO_KEY`
   keeps working in the cloud); otherwise it generates fresh keys.
-- `federate` registers your repo's GitHub Actions runner as a trusted
-  issuer — this is what lets CI log in to Azure without any secret.
+- `federate` registers your repo's GitHub Actions issuer/subject as a
+  federated credential **on the CI Entra app from Step 2** — this is what
+  lets CI log in to Azure without any secret.
 
 If you need your API key later:
 

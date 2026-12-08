@@ -1,0 +1,139 @@
+Identity Guard — Presentation Script, Formal Register (one section per slide)
+=============================================================================
+
+SLIDE 1 — Identity Guard (title)
+--------------------------------
+This presentation concerns Identity Guard, a PII-encryption service positioned
+between client applications and their LLM service provider. All personally
+identifiable entities within outbound text — names, national identifiers,
+telephone numbers, email addresses, IBANs and wallet addresses — are encrypted
+in place prior to transmission, and the corresponding tokens are restored in
+the provider's response, so that the exchange is functionally identical to an
+unmediated conversation. The service is stateless, built upon FastAPI,
+Microsoft Presidio and AES-256-GCM, and is distributed as a Docker Compose
+deployment listening on port 8844.
+
+SLIDE 2 — Why this exists: LLM APIs are a PII leak path
+-------------------------------------------------------
+Text submitted to an LLM API is, by definition, text in transit, and in
+practice it routinely contains personally identifiable information of a
+sensitive character. Once transmitted, that data resides on third-party
+infrastructure, where it may be logged, retained, or applied to model
+improvement — a condition at odds with the minimisation obligations of GDPR,
+HIPAA and PCI-DSS. A naïve remediation of removing such values is
+unsatisfactory: the model must still reference the person and the number, and
+both deletion and unkeyed hashing degrade the coherence of the conversation.
+The adopted design therefore conceals the values while preserving their
+structure: each PII span is encrypted in place on egress and decrypted on
+return.
+
+SLIDE 3 — How it works: encrypt out, decrypt in
+-----------------------------------------------
+The complete protocol comprises exactly two API calls. Outbound, the client
+submits the original text to POST /v1/encrypt; the service substitutes each
+detected PII value with a sealed token, and only the sanitised text is
+forwarded to the model provider, which never receives raw personal data.
+Inbound, the provider's reply — which carries the tokens intact — is submitted
+to POST /v1/decrypt, and the client receives the restored original values.
+The governing rule is strict: under no circumstances does text other than the
+output of /v1/encrypt cross the boundary to the model provider.
+
+SLIDE 4 — Under the hood: Detect, Encrypt, Swap
+-----------------------------------------------
+Entity detection is performed by Microsoft Presidio, which combines spaCy
+natural-language processing with regex-based recognisers across ten entity
+classes — PERSON, US_SSN, LOCATION, PHONE_NUMBER, EMAIL_ADDRESS, CREDIT_CARD,
+CRYPTO, IBAN, IP address and MAC address — subject to a confidence threshold
+that may be adjusted per request. Each confirmed value is then sealed under
+AES-256-GCM with a key derived from the operator's CRYPTO_KEY, employing a
+fresh nonce per value; consequently identical inputs yield distinct tokens on
+each invocation. The substitution affects only the PII span itself: punctuation,
+whitespace and surrounding context remain unaltered, preserving the model's
+comprehension of the query. Furthermore, as the system maintains no persistent
+state, any instance in possession of the same CRYPTO_KEY is able to decrypt
+any token, on any host, at any time.
+
+SLIDE 5 — The token: a self-contained sealed value
+--------------------------------------------------
+A sealed value consists of a base64url payload of no fewer than 39 characters,
+terminated by the literal suffix -pii. The payload is entirely self-contained —
+comprising a 12-byte nonce, the AES-256-GCM ciphertext and a 16-byte
+authentication tag — and therefore may be stored, transmitted, or logged
+without the service retaining any associated state. Two characteristics warrant
+particular attention: the construction is non-deterministic, so an identical
+value is encrypted to a distinct token on each occasion, and it is
+tamper-evident, in that any alteration causes the authentication check to
+fail, the token to be preserved verbatim, and the occurrence to be reported in
+failed_count; no data is silently discarded. In addition, the entity type is
+deliberately excluded from the token and reported in the detected map, and
+tokens issued under the legacy format remain fully decryptable.
+
+SLIDE 6 — Reference: four endpoints, two of them matter
+--------------------------------------------------------
+The API surface comprises four endpoints; the operational core consists of
+POST /v1/encrypt and POST /v1/decrypt, each of which requires credential
+presentation via the X-API-Key header or a Bearer token. GET /health provides
+an unauthenticated liveness probe, and GET / returns service identification
+together with an endpoint index. Credential verification employs
+constant-time comparison, such that an unsuccessful attempt — whether for a
+missing or an incorrect key — is indistinguishable in its response, thereby
+excluding timing-based key recovery. The API_KEY configuration accepts a
+comma-separated list, which constitutes the mechanism for zero-downtime
+rotation: admit the successor key, migrate clients, and withdraw the former.
+Error semantics are equally deliberate: 400 indicates that the input already
+contains tokens and is therefore refused to preclude irreversible
+double-encryption; 413 indicates an oversized payload; 422 indicates a
+malformed request body.
+
+SLIDE 7 — In action: a real round trip
+---------------------------------------
+The following is an authentic exchange executed against the running service.
+The submitted text contains a person's name and a telephone number; the
+response returns both values sealed as -pii tokens, with entity_count of two
+and a detected map attributing one PERSON and one PHONE_NUMBER. The
+sanitised text is then presented to the LLM, whose reply retains the tokens in
+situ. Upon submission of that reply to /v1/decrypt, the original values are
+restored in full, with restored_count of two and failed_count of zero. The
+provider's exposure was limited to opaque tokens throughout; this sequence
+demonstrates the service's central guarantee in a single completed cycle.
+
+SLIDE 8 — Security posture: nine controls, verified
+----------------------------------------------------
+Nine controls are implemented in the service, each confirmed by test rather
+than asserted by design document. Cryptographically, AES-256-GCM provides
+authenticated encryption, so that a compromised token fails its integrity
+verification and is reported rather than accepted; credential checks are
+executed in constant time, foreclosing timing-based attacks. Operationally,
+request and response bodies are excluded from all logging, a 400-class guard
+prevents double-encryption of already-tokenised input, decryption failures are
+preserved in the output and quantified in failed_count, and the container runs
+under a dedicated non-root account with all dependencies pinned. Because the
+architecture is stateless, failover and disaster recovery reduce to provisioning
+a fresh host with the image and the two keys held in the operator's vault.
+
+SLIDE 9 — Deployment & ops: up in four commands
+------------------------------------------------
+Deployment is effected through a single Docker Compose definition: the
+operator provisions the environment file with CRYPTO_KEY and API_KEY, and the
+service is started and reported healthy on port 8844. The image embeds
+FastAPI, Presidio and the spaCy model; a missing mandatory key results in an
+immediate failure at boot, ensuring the service cannot operate in an
+unprotected state. A healthcheck polls /health at thirty-second intervals,
+providing continuous liveness assurance to the orchestrator. Since the service
+is stateless, horizontal scale is achieved by deployment of additional
+replicas behind a load balancer, each capable of decrypting the identical token
+population. The accompanying ADMIN_OPS.md document provides runbooks for key
+rotation, failed_count triage, anomalous 400/401 activity, and full
+reconstruction from source.
+
+SLIDE 10 — Verified, not claimed
+---------------------------------
+Prior to release, six verification checks were executed against the live
+service, all of which passed: the health endpoint responded 200 with a
+positive status; encryption produced sealed -pii tokens with no residual raw
+PII; the decryption round trip restored the text exactly, with failed_count of
+zero; absent or incorrect credentials were rejected with 401 on both header
+mechanisms; resubmission of tokenised text was refused with 400; and legacy
+tokens remained decryptable. The conclusion is unambiguous: no raw personal
+data crosses the API boundary to the model provider. This guarantee is not
+asserted; it is reproducible at any time by a single curl invocation.

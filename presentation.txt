@@ -1,0 +1,126 @@
+Identity Guard — Presentation Script (speaker notes, one section per slide)
+===========================================================================
+
+SLIDE 1 — Identity Guard (title)
+--------------------------------
+Identity Guard is a PII-encryption layer that sits between your application and
+your LLM service provider. Before any text goes to the model, every PII value —
+names, phone numbers, SSNs, emails, IBANs, wallet addresses — is encrypted in
+place, and when the LLM's response comes back it is decrypted, so the
+conversation reads exactly as if nothing happened. It is a simple, stateless
+service built on FastAPI, Microsoft Presidio, AES-256-GCM and Docker Compose,
+running on any host you control, by default on port 8844.
+
+SLIDE 2 — Why this exists: LLM APIs are a PII leak path
+-------------------------------------------------------
+Every prompt you send to an LLM API is text on a wire, and that text routinely
+contains names, SSNs, phone numbers, emails, IBANs and wallet addresses. That
+text lands on external infrastructure — it may be logged, retained, or even used
+to train their models — and frameworks like GDPR, HIPAA and PCI-DSS expect PII
+shared with processors to be minimized and protected. The problem is that simply
+stripping PII breaks the conversation: the model still has to talk about that
+person and that number, so deletion loses context and naive hashing breaks
+cross-references. Our answer is to hide the values but keep the structure —
+encrypt each PII span in place on the way out, and decrypt it back on the way
+home.
+
+SLIDE 3 — How it works: encrypt out, decrypt in
+-----------------------------------------------
+The entire flow is just two API calls. On the way out, your app posts the
+original text to /v1/encrypt, Identity Guard seals every PII value into a token,
+and only that sanitized text reaches the LLM provider — the provider never sees
+raw PII. On the way back, the provider's reply carries those same tokens, you
+post it to /v1/decrypt, and your app gets the final answer with the original
+values restored. The golden rule to keep in mind: only the output of
+/v1/encrypt ever crosses the boundary to the model provider — never the original
+text.
+
+SLIDE 4 — Under the hood: Detect, Encrypt, Swap
+-----------------------------------------------
+Detection is done by Microsoft Presidio, which combines spaCy NLP with regex
+recognizers to find ten entity types — PERSON, US_SSN, LOCATION, PHONE_NUMBER,
+EMAIL_ADDRESS, CREDIT_CARD, CRYPTO, IBAN, IP and MAC — with a confidence
+threshold you can tune per request. Each detected value is then sealed with
+AES-256-GCM under a key derived from your CRYPTO_KEY, using a fresh nonce per
+value, so the same name produces a different token on every single call. Finally
+we swap only the PII span in place — punctuation, spacing and everything else
+stay identical, so the model keeps the full context of your question. And
+because there is no database, any replica holding the same CRYPTO_KEY can
+decrypt any token, anywhere, at any time.
+
+SLIDE 5 — The token: a self-contained sealed value
+--------------------------------------------------
+This is what a sealed value looks like: a base64url payload of at least 39
+characters followed by the literal -pii suffix. The payload is entirely
+self-contained — a 12-byte nonce, the AES-256-GCM ciphertext and a 16-byte
+authentication tag — which means you can store, forward or even log the token,
+and the service keeps no state about it. Two properties deserve emphasis: it is
+non-deterministic, so the same value encrypts to a different token each time,
+and it is tamper-evident — if someone tampers with it, the GCM check fails and
+the token is preserved and counted in failed_count, so nothing is ever silently
+lost. It is also type-agnostic: the entity type is not baked into the token, it
+is reported in the detected map, and legacy tokens from earlier versions still
+decrypt.
+
+SLIDE 6 — Reference: four endpoints, two of them matter
+--------------------------------------------------------
+There are four endpoints, and the two that matter are POST /v1/encrypt and
+POST /v1/decrypt — both require an API key, passed as the X-API-Key header or
+as a Bearer token. GET /health is the unauthenticated liveness probe, and GET /
+gives you service info and an index of the endpoints. Authentication uses a
+constant-time comparison, so a failed key check gets the same generic 401
+whether the key is missing or wrong — no timing, no fingerprinting. API_KEY
+accepts a comma-separated list, which is exactly how zero-downtime rotation
+works: add the new key, switch clients over, then drop the old one. And the
+error codes are deliberate — 400 means the text already contains tokens so you
+can't double-encrypt it, 413 means it is too long, and 422 means the body is
+malformed.
+
+SLIDE 7 — In action: a real round trip
+---------------------------------------
+This is a real round trip through the running service. The request contains a
+name and a phone number, and the response comes back with both sealed into
+-pii tokens — and notice entity_count and the detected map tell you exactly
+what was found: one PERSON and one PHONE_NUMBER. You then send the sanitized
+text to your LLM, and it replies while still referring to those same tokens.
+When you post that reply to /v1/decrypt, the exact original values come back —
+John Smith and the full phone number — with restored_count of 2 and
+failed_count of 0. The provider only ever saw opaque tokens; that is the whole
+guarantee in one exchange.
+
+SLIDE 8 — Security posture: nine controls, verified
+----------------------------------------------------
+These are the nine controls the service ships with, and each one was verified,
+not just claimed. On the cryptography side: AES-256-GCM is authenticated
+encryption, so a tampered token fails its check and is reported instead of
+silently trusted, and API keys are compared in constant time to rule out timing
+attacks. On the operational side: PII bodies never reach the logs, a 400 guard
+refuses to double-encrypt text that already carries tokens, failed decryptions
+are preserved and counted rather than lost, and the container runs non-root
+with every dependency pinned. And because the service is stateless, failover
+and disaster recovery are trivial — a fresh machine, the image, and the two
+keys from your vault give you a working replica.
+
+SLIDE 9 — Deployment & ops: up in four commands
+------------------------------------------------
+Everything runs from a single Docker Compose file: copy the env example, set
+CRYPTO_KEY and API_KEY, and docker compose up — and you should see the
+container healthy on port 8844 within moments. The image bundles FastAPI,
+Presidio and the spaCy model, and if a required key is missing it fails fast at
+boot instead of starting in a broken state. The healthcheck pings /health every
+30 seconds, so your orchestrator knows immediately if the service dies. Because
+it is stateless, scaling is just running N replicas behind a load balancer —
+every replica decrypts the same tokens. And ADMIN_OPS.md ships with the
+runbooks: key rotation, failed_count triage, 400/401 spikes, and
+rebuild-from-scratch.
+
+SLIDE 10 — Verified, not claimed
+---------------------------------
+Before handing this to you, I ran six checks against the live service and all
+of them passed: the health endpoint returns 200 ok, encrypt emits sealed -pii
+tokens with no raw PII left behind, the round trip restores exact text with a
+failed_count of zero, a missing or wrong key gets 401 on both headers,
+re-sending already-tokenized text is rejected with 400, and legacy tokens still
+decrypt. The bottom line is simple: zero raw PII ever crosses the API boundary
+into the model provider. That is the guarantee — and it is demonstrable right
+now, with a single curl command.

@@ -1,0 +1,150 @@
+Identity Guard — Azure Deployment Presentation Script (speaker notes, one section per slide)
+============================================================================================
+
+SLIDE 1 — Identity Guard on Azure (title)
+-----------------------------------------
+This deck is the companion to the original Identity Guard presentation: the same
+PII-encryption service, now deployed to Azure Web App Service (Linux, Python
+3.12) with no Docker image anywhere in the picture. The code is deployed from
+GitHub by GitHub Actions, and every secret that lives in .env locally now lives
+in Azure Key Vault in the cloud. The application itself is unchanged — it still
+just reads CRYPTO_KEY, API_KEY and the other settings from environment
+variables, and that is exactly what App Service provides. The live URL you
+will see in the rest of the deck is ig-identityguard.azurewebsites.net, and
+every one of the four chips on this slide — App Service, Key Vault, GitHub
+Actions, and OIDC with no client secret — has its own slide coming up.
+
+SLIDE 2 — Same app — two ways to run it
+---------------------------------------
+The left side is the reassuring half: nothing about the service changes. Same
+FastAPI endpoints, same Presidio detection, same AES-256-GCM tokens, same
+X-API-Key authentication, and app/config.py still reads its values from the
+environment — and critically, if the cloud runs with the same CRYPTO_KEY,
+tokens encrypted locally still decrypt in the cloud, so nothing is stranded.
+The right side is what actually changes, and it is all platform: the Docker
+image becomes an App Service Linux site, docker compose up becomes a git push
+to main, the .env file on the host becomes Key Vault secrets, the compose
+healthcheck becomes a CI smoke test, and the whole thing boots through
+startup.sh — pip install, the spaCy model download (cached after first boot),
+uvicorn. Emphasize the green line: zero changes to application code.
+
+SLIDE 3 — One push to main = one verified deploy
+------------------------------------------------
+Read the diagram left to right: the GitHub repo holds the code and the
+workflow; GitHub Actions picks up the push to main and signs into Azure with an
+OIDC token — no client secret; it reads the eight secrets from Azure Key Vault;
+and it writes them into App Service as app settings, which are environment
+variables to the app. The code itself is zip-deployed to the same app, and
+startup.sh runs at boot with the model cached from the previous boot. The
+light bar at the bottom is the one sentence to remember about secrets: they
+flow Key Vault to Actions at deploy time, into app settings, into environment
+variables, into the app — and the app never reads a .env file in the cloud.
+load_dotenv() there is a harmless no-op.
+
+SLIDE 4 — Keys in Key Vault — only IDs in GitHub
+------------------------------------------------
+This is the split that makes the design safe, and it is deliberately
+mechanical: the Key Vault secret names ARE the environment-variable names, so
+nothing anywhere in the chain renames or maps anything. On the left, the eight
+secrets — CRYPTO_KEY and API_KEY are the real keys, and the other six are
+tunable settings stored the same way for consistency; none of them is ever in
+GitHub, the repo, logs, or docs. On the right, the six values GitHub does
+hold: client id, tenant id, subscription id, resource group, web app name,
+vault name. Stress the two colored lines: these are identifiers for things you
+own, and with no key they cannot sign in to Azure — and there is no
+AZURE_CLIENT_SECRET, because that is the point. Leaking the GitHub side costs
+an attacker nothing.
+
+SLIDE 5 — OIDC federation — nothing secret to steal
+---------------------------------------------------
+This answers "how do we store things securely in GitHub?" — by storing no
+credentials there at all. The trust statement shown on the left lives on the
+web app's managed identity: GitHub Actions presents the issuer
+token.actions.githubusercontent.com and a subject that pins your exact repo and
+the main branch, and Azure returns a token valid for about an hour, scoped by
+RBAC to reading one vault and managing one web app. The right-hand column is
+the checklist of why this beats the classic client-secret login: zero standing
+credentials on GitHub, trust scoped so a fork of your repo cannot mint tokens,
+revocation is a single delete, least privilege, and nothing to rotate on the
+GitHub side. The red bar is the escape hatch: if your tenant cannot enable
+federated credentials, the documented fallback in AZURE_GITHUB_SECRETS.md §8
+uses a client secret — but it is a standing credential, so it gets a rotation
+schedule, and it is marked not recommended for a reason.
+
+SLIDE 6 — scripts/azure_bootstrap.sh — the whole lifecycle
+----------------------------------------------------------
+Everything Azure-side is one idempotent script with six subcommands, so the
+setup is a handful of typed commands rather than portal clicking. create-all
+builds the resource group, the App Service plan, the Linux web app with
+startup.sh wired in, the hardened Key Vault, and the RBAC role for the CI
+client. seed puts all eight secrets into Key Vault — copying values from a
+local .env when present, generating CRYPTO_KEY and API_KEY with openssl when
+not. federate registers the OIDC trust for your repo's main branch. rotate api
+and rotate crypto are the two day-2 runs, and status never prints secret
+values. Every name is deterministic and overridable: ig-azure-rg,
+ig-identityguard, ig-identityguard-kv; if the web app name is already taken
+globally you just re-run with IG_WEBAPP_NAME=ig-identityguard-XXXX, and
+IG_LOCATION and IG_SKU cover the rest. One az login covers all of it, and the
+script prints the six GitHub secrets to add and nothing sensitive.
+
+SLIDE 7 — .github/workflows/azure-appservice-deploy.yml
+--------------------------------------------------------
+The pipeline is five steps in a strict order, and the order is the point.
+First, Azure/login with OIDC — client id, tenant, subscription, and no
+secret. Second, Azure/KeyVault pulls the eight secrets into the job's
+environment. Third, the app-settings action pushes them into App Service
+BEFORE the code deploys, so the app's next restart already sees the current
+values. Fourth, the webapps action zip-deploys the repo — no Docker, just the
+Python source plus startup.sh. Fifth, a smoke test in plain bash: poll
+/health for up to about twelve minutes because the first boot downloads the
+spaCy model, then run a real encrypt call and assert the response carries
+-pii tokens, then decrypt it back and assert the text round-trips exactly and
+failed_count is zero. Two hygiene notes: all actions are version-pinned, and
+because GitHub does not log-mask Key Vault values the way it masks repo
+secrets, the workflow simply never echoes them — a green run is the
+verification.
+
+SLIDE 8 — startup.sh — what App Service runs on every boot
+-----------------------------------------------------------
+App Service's WEBSITE_STARTUP_FILE points at startup.sh, so every (re)start is
+the same three phases under set -euo pipefail: pip install the pinned
+requirements; download the spaCy en_core_web_lg model only if it is missing,
+which is what makes the first boot slow and every later one fast; and exec
+uvicorn with the app factory on the PORT App Service assigns — no
+hard-coded port, no Docker. The right-hand panel is the rationale: the script
+is idempotent, so restarts are safe; the CI's twelve-minute health poll
+absorbs the first-boot download; and workers=1 is deliberate because the spaCy
+model lives in-process, so more workers means more RAM for identical
+capability — the scaling answer is more instances, not more workers, and none
+of this touches the application code.
+
+SLIDE 9 — Rotate, harden, scale — all scripted
+----------------------------------------------
+Day-2 operations are six cards, all of them scriptable. Rotate API_KEY with
+zero downtime: append the new key to the comma-list, deploy, migrate clients,
+drop the old one — rotate api does the vault half. Rotate CRYPTO_KEY only in a
+planned window, because tokens sealed under the old key will surface as
+failed_count and cannot be recovered. Harden: EXPOSE_DOCS=false in production,
+private repo with branch protection on main, and vault audit events flowing to
+Log Analytics. Scale out, not up. Observe: JSON logs with no PII bodies, the
+portal Console showing each startup.sh phase, and /health as the liveness
+signal. And teardown is a single destroy command — irreversible, and it
+disables purge protection first, which is the honest warning that deletion
+here means deletion.
+
+SLIDE 10 — What you ship, and the rule that holds it together
+--------------------------------------------------------------
+The four boxes are the whole delivery: Key Vault holds the eight secrets —
+the only home of the real keys; the GitHub repo holds six IDs and names plus
+the workflow, with zero credentials in it; GitHub Actions signs in with a
+short-lived OIDC token that is scoped by RBAC; and App Service runs the very
+same application with its secrets as environment variables over HTTPS. The
+navy bar is the sentence to take away: secrets live in Key Vault, GitHub
+stores only names and signs in with a time-limited token, so leaking GitHub
+costs nothing — the keys never were there. The pre-flight box is the short
+form of the full checklist in AZURE_GITHUB_SECRETS.md §10: .env gitignored,
+an Entra app with no client secret, the federated credential on main, scoped
+RBAC, a hardened vault, and the negative test where deleting the federation
+makes the login fail. Close on the cyan line: a green CI run IS the
+verification — health, encrypt/decrypt round trip, and zero failed tokens on
+the live URL.
