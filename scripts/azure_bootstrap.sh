@@ -68,10 +68,19 @@ cmd_create_all() {
   else
     az webapp create -g "$RG" -n "$WEBAPP_NAME" -p "$plan" \
       --runtime "PYTHON|3.12" --assign-identity >/dev/null
-    # App Service runs startup.sh (pip install + spaCy model + uvicorn)
-    # on every (re)start instead of its default web server.
+    # App Service runs startup.sh (pip install + spaCy model + uvicorn) on
+    # every (re)start instead of its default web server. Set the site's App
+    # Command Line (appCommandLine) directly — Oryx honors it with full
+    # precedence and skips framework detection. The CI deploy step sets the
+    # same thing, so this is defense-in-depth for a freshly created app.
     az webapp config appsettings set -g "$RG" -n "$WEBAPP_NAME" \
-      --settings PYTHON_VERSION=3.12 WEBSITE_STARTUP_FILE=startup.sh >/dev/null
+      --settings PYTHON_VERSION=3.12 >/dev/null
+    local sub_id
+    sub_id="$(az account show --query id -o tsv)"
+    az rest --method PATCH \
+      --url "subscriptions/${sub_id}/resourceGroups/${RG}/providers/Microsoft.Web/sites/${WEBAPP_NAME}" \
+      --body '{"properties":{"appCommandLine":"bash /home/site/wwwroot/startup.sh"}}' >/dev/null \
+      || log "  WARNING: could not set appCommandLine — the CI deploy step will set it anyway."
     # The spaCy model needs headroom; keep the site from being scaled to 0
     # in a cheap way — optional, uncomment if you want it:
     # az webapp config auto-scale set ... (see AZURE_DEPLOYMENT.md day-2 ops)

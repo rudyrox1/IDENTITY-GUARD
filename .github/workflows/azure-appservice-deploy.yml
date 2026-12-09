@@ -84,9 +84,9 @@ jobs:
       #    by the deploy already sees the current values. The underscored
       #    names below are App Service setting names — the app reads them
       #    as env vars; only the Key Vault names were hyphenated.
-      #    WEBSITE_STARTUP_FILE + PYTHON_VERSION are re-set on EVERY deploy
-      #    (idempotent): without them App Service serves its welcome page
-      #    instead of running startup.sh.
+      #    PYTHON_VERSION is re-set on EVERY deploy (idempotent) so the site
+      #    stays on Python 3.12. The actual startup command is set by the
+      #    deploy step's startup-command input (below), not an app setting.
       - name: Push Key Vault values as App Service settings
         shell: bash
         run: |
@@ -102,20 +102,22 @@ jobs:
               "MAX_TEXT_LENGTH=$MAX_TEXT_LENGTH" \
               "LOG_LEVEL=$LOG_LEVEL" \
               "EXPOSE_DOCS=$EXPOSE_DOCS" \
-              "WEBSITE_STARTUP_FILE=startup.sh" \
-              "PYTHON_USE_GUNICORN_CONFIG_FROM_PATH=/home/site/wwwroot/gunicorn.conf.py" \
               "PYTHON_VERSION=3.12"
 
-      # 4) Deploy the code from this repo (zip package — no Docker image).
-      #    startup.sh at the repo root is picked up by App Service and runs
-      #    pip install + spacy model (cached) + uvicorn.
+      # 4) Deploy the code from this repo (zip package — no Docker image) AND
+      #    set the App Command Line so App Service runs startup.sh directly.
+      #    startup.sh does pip install + spaCy model (cached) + uvicorn, which
+      #    bypasses Oryx framework detection (the auto-detected gunicorn path
+      #    failed because the default build never installed the dependencies).
+      #    `restart: true` recycles the site after the command is written so it
+      #    takes effect immediately, within the smoke-test window below.
       - name: Deploy to App Service (zip deploy)
         uses: Azure/webapps-deploy@v2
         with:
           app-name: ${{ secrets.AZURE_WEBAPP_NAME }}
           resource-group: ${{ secrets.AZURE_RESOURCE_GROUP }}
-          pack: true
-          deployZipPackage: true
+          startup-command: bash /home/site/wwwroot/startup.sh
+          restart: true
 
       # 5) Smoke-test the live service. First boot can take many minutes
       #    (spaCy model download), so poll /health before giving up.

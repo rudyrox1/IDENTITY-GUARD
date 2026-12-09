@@ -1,10 +1,11 @@
 # Identity Guard — Azure Quickstart (simple guide)
 
 Everything below is backed by code already in this repo:
-`scripts/azure_bootstrap.sh` (provisioning), `wsgi.py` + `gunicorn.conf.py`
-(app boot on App Service — gunicorn/uvicorn), `startup.sh` (alternate boot
-path), and `.github/workflows/azure-appservice-deploy.yml` (deploy + smoke
-test).
+`scripts/azure_bootstrap.sh` (provisioning), `startup.sh` (app boot on App
+Service — the deploy sets it as the App Command Line: pip install + spaCy
+model + uvicorn), `wsgi.py` + `gunicorn.conf.py` (fallback boot path, used
+only if the command line is ever cleared), and
+`.github/workflows/azure-appservice-deploy.yml` (deploy + smoke test).
 
 The full detailed procedure (troubleshooting, rotation runbook, threat model)
 is in [AZURE_DEPLOYMENT.md](AZURE_DEPLOYMENT.md) and
@@ -162,12 +163,12 @@ bash scripts/azure_bootstrap.sh destroy         # delete everything
 - **503 on first call** → normal; model still downloading. Portal → *Log
   stream* shows `==> downloading spaCy model ...` (or the `startup.sh`
   phases).
-- **Site shows the Azure welcome page** → the app never booted (App Service
-  swallowed a startup error). The *Log stream* must show `==> spaCy model ...`
-  (wsgi.py path) or `==> Identity Guard boot` (startup.sh path); if neither
-  appears, re-check the app settings
-  (`WEBSITE_STARTUP_FILE`, `PYTHON_USE_GUNICORN_CONFIG_FROM_PATH`,
-  `PYTHON_VERSION`) and see [AZURE_DEPLOYMENT.md §13](AZURE_DEPLOYMENT.md).
+- **Site shows the Azure welcome page** (`Server: gunicorn`) → Oryx ran its
+  *default framework detection* because the **App Command Line was empty**.
+  It must read `bash /home/site/wwwroot/startup.sh` — check portal
+  *Configuration → App command line* (see [AZURE_DEPLOYMENT.md §13](AZURE_DEPLOYMENT.md)
+  for the `az rest` one-liner). Re-running the deploy workflow sets it again
+  (via the `startup-command` input) and restarts the site.
 - **401 on every call** → `API_KEY` app setting missing/empty — re-run the
   workflow and check the "Push Key Vault values" step.
 - **RBAC error in the CI log** → `create-all` assigns `Key Vault Secrets

@@ -40,7 +40,7 @@ python -m pip install --disable-pip-version-check --no-cache-dir -r requirements
 # find_spec only checks the model PACKAGE exists — spacy.load() would load
 # the whole model into RAM just to test presence (OOM risk on a B1).
 if ! python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('en_core_web_lg') else 1)" >/dev/null 2>&1; then
-  echo "==> spaCy model missing — downloading en_core_web_lg (first boot)..."
+  echo "==> downloading spaCy model en_core_web_lg (~560 MB, first boot)..."
   python -m spacy download en_core_web_lg
 else
   echo "==> spaCy model en_core_web_lg already installed (cached)"
