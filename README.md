@@ -1,4 +1,4 @@
-# Identity Guard
+# Identity Guard 1.0
 
 PII guard for LLM traffic: **encrypt PII entities out of text before it leaves
 your perimeter**, send the clean text to your LLM provider, then **decrypt the
@@ -12,7 +12,7 @@ API boundary into the model provider.
 ## How it works
 
 ```
-"John Smith called from 1-404-468-0678. SSN 257-01-9529."
+"John Smith called from 1-404-468-0679. SSN 257-01-9529."
         │  POST /v1/encrypt
         ▼
 "zG1…-pii called from Qw3…-pii. SSN Rt8…-pii."
