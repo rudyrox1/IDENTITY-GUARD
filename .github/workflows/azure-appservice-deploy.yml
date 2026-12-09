@@ -156,9 +156,13 @@ jobs:
             -H 'Content-Type: application/json' -H "X-API-Key: $API_KEY" \
             -d "$(python3 -c 'import json,sys; print(json.dumps({"text": sys.argv[1]}))' "$ENC_TEXT")")
           echo "decrypt: $DEC"
-          echo "$DEC" | python3 - "$ORIG" <<'PY'
+          # The payload must arrive via argv: the heredoc IS stdin (it carries
+          # the script), so a pipe into python3 is silently shadowed by the
+          # << redirection and json.load(sys.stdin) would read only the empty
+          # end of the heredoc (JSONDecodeError at char 0).
+          python3 - "$ORIG" "$DEC" <<'PY'
           import json, sys
-          d = json.load(sys.stdin)
+          d = json.loads(sys.argv[2])
           assert d["text"] == sys.argv[1], "round-trip mismatch"
           assert d.get("failed_count", 0) == 0, "failed_count != 0"
           print("round trip OK")
