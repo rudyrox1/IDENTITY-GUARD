@@ -127,9 +127,10 @@ The workflow runs automatically on push to `main` (or click
 > login → read Key Vault → push app settings → zip deploy → smoke test
 
 **The first run is slow (~10 min):** the app downloads the spaCy model once
-(~560 MB, logged as `==> downloading spaCy model ...`). A **green run = a
-working app** — it already did an encrypt/decrypt round-trip against the live
-URL.
+(~400 MB, logged as `==> downloading spaCy model ...`). It is cached in a
+persistent venv under `/home`, so only the FIRST boot per container is slow.
+A **green run = a working app** — it already did an encrypt/decrypt
+round-trip against the live URL.
 
 Your public endpoint: `https://ig-identityguard.azurewebsites.net`
 

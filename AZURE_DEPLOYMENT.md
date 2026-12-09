@@ -165,11 +165,12 @@ this design and the client-secret fallback (not recommended).
   `push` to `main` and on manual **Run workflow**.
 - Watch the run: **login → read Key Vault → push app settings → zip-deploy →
   smoke test**.
-- **First boot is slow** — the spaCy model `en_core_web_lg` (~560 MB) is
-  downloaded once on the first start (logged by `startup.sh` as
+- **First boot is slow** — the spaCy model `en_core_web_lg` (~400 MB) is
+  downloaded once per container (logged by `startup.sh` as
   `==> downloading spaCy model ...`). The CI smoke test polls `/health` for
-  up to ~12 minutes. Subsequent restarts are fast (model cached on the site
-  filesystem).
+  up to ~12 minutes. Subsequent restarts are fast: `startup.sh` installs
+  everything into a persistent venv (`antenv`) under `/home/site/wwwroot`,
+  and only `/home` survives a container restart.
 
 ## 11. Step 7 — Verify
 
@@ -234,7 +235,7 @@ bash scripts/azure_bootstrap.sh destroy      # deletes the resource group
 
 | Symptom | Likely cause / fix |
 |---|---|
-| Site shows the Azure welcome page (`hostingstart…`, `Server: gunicorn`), `/health` never comes up, or the app log shows `ModuleNotFoundError: No module named 'uvicorn'` | The site ran its **default Oryx framework detection** instead of our code — the **App Command Line was empty**, so Oryx auto-picked an entry file and the dependencies were never installed for that path. **Fix (in the workflow):** the deploy step's `startup-command` input sets the site's **App Command Line** (`appCommandLine`) to `bash /home/site/wwwroot/startup.sh`; Oryx honors it with *full precedence* and skips framework detection entirely. `startup.sh` does `pip install -r requirements.txt`, ensures the spaCy model, then runs `python -m uvicorn app.main:app`; `restart: true` recycles the site so the new command takes effect within the smoke-test window. `create-all` sets the same `appCommandLine` (via `az rest` PATCH) so a freshly created app also boots correctly. To diagnose a repeat: portal *Log stream* should show `==> Identity Guard boot` — if it doesn't, the App Command Line was cleared or overwritten; check it with `az rest --url "subscriptions/<sub-id>/resourceGroups/ig-azure-rg/providers/Microsoft.Web/sites/ig-identityguard" --query properties.appCommandLine -o tsv` (expect `bash /home/site/wwwroot/startup.sh`) or the portal *Configuration → App command line*. `wsgi.py` + `gunicorn.conf.py` remain as a fallback only: if the command line is ever cleared, Oryx's "Flask detection" finds `wsgi.py` → `gunicorn wsgi:app` with ASGI workers. If `python -m spacy download` fails on a B1 it may be the site disk quota — step up to S1 or use `en_core_web_sm`. |
+| Site shows the Azure welcome page (`hostingstart…`, `Server: gunicorn`), `/health` never comes up, or the app log shows `ModuleNotFoundError: No module named 'uvicorn'` | The site ran its **default Oryx framework detection** instead of our code — the **App Command Line was empty**, so Oryx auto-picked an entry file and the dependencies were never installed for that path. **Fix (in the workflow):** the deploy step's `startup-command` input sets the site's **App Command Line** (`appCommandLine`) to `bash /home/site/wwwroot/startup.sh`; Oryx honors it with *full precedence* and skips framework detection entirely. `startup.sh` creates a persistent venv (`antenv` under `/home/site/wwwroot`), runs `pip install -r requirements.txt` in it, ensures the spaCy model, then runs `uvicorn app.main:app` from that venv (the venv lives under `/home`, which is the only part of the site that survives a container restart — so restarts are fast); `restart: true` recycles the site so the new command takes effect within the smoke-test window. `create-all` sets the same `appCommandLine` (via `az rest` PATCH) so a freshly created app also boots correctly. To diagnose a repeat: portal *Log stream* should show `==> Identity Guard boot` — if it doesn't, the App Command Line was cleared or overwritten; check it with `az rest --url "subscriptions/<sub-id>/resourceGroups/ig-azure-rg/providers/Microsoft.Web/sites/ig-identityguard" --query properties.appCommandLine -o tsv` (expect `bash /home/site/wwwroot/startup.sh`) or the portal *Configuration → App command line*. `wsgi.py` + `gunicorn.conf.py` remain as a fallback only: if the command line is ever cleared, Oryx's "Flask detection" finds `wsgi.py` → `gunicorn wsgi:app` with ASGI workers. If `python -m spacy download` fails on a B1 it may be the site disk quota — step up to S1 or use `en_core_web_sm`. |
 | 503 / timeout on first call | First boot downloading the spaCy model — wait; `startup.sh` logs each phase. Check *Console* logs in the portal. |
 | `Missing required environment variable 'CRYPTO_KEY'` | App settings not pushed — run the workflow again, or check the `Push Key Vault values` step for RBAC errors. |
 | 401 on every call | `API_KEY` app setting is empty or the header is wrong (`X-API-Key` or `Authorization: Bearer`). |
@@ -248,7 +249,7 @@ bash scripts/azure_bootstrap.sh destroy      # deletes the resource group
 
 | File | Purpose |
 |---|---|
-| `startup.sh` | **The boot path** — set as the App Command Line (`appCommandLine`): pip install → spaCy model (cached) → `python -m uvicorn app.main:app` on `$PORT` |
+| `startup.sh` | **The boot path** — set as the App Command Line (`appCommandLine`): persistent venv `antenv` under `/home` → pip install → spaCy model (persists across restarts) → `uvicorn app.main:app` on `$PORT` (workers=1) |
 | `wsgi.py` | Fallback only — if the App Command Line is ever cleared, Oryx's "Flask detection" finds this → `gunicorn wsgi:app`; pre-downloads the spaCy model, then exposes the FastAPI app |
 | `gunicorn.conf.py` | Fallback only — makes gunicorn workers ASGI (`uvicorn.workers.UvicornWorker`, `workers=1`) for the `wsgi.py` path |
 | `.github/workflows/azure-appservice-deploy.yml` | OIDC login → Key Vault → app settings → zip deploy → smoke test |

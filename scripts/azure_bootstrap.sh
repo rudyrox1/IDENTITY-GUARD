@@ -73,8 +73,11 @@ cmd_create_all() {
     # Command Line (appCommandLine) directly — Oryx honors it with full
     # precedence and skips framework detection. The CI deploy step sets the
     # same thing, so this is defense-in-depth for a freshly created app.
+    # WEBSITES_CONTAINER_START_TIME_LIMIT: give the first boot (venv create
+    # + pip install + ~400 MB spaCy model) up to 15 minutes before the
+    # platform kills the container ("Site startup probe failed", ~230 s).
     az webapp config appsettings set -g "$RG" -n "$WEBAPP_NAME" \
-      --settings PYTHON_VERSION=3.12 >/dev/null
+      --settings PYTHON_VERSION=3.12 WEBSITES_CONTAINER_START_TIME_LIMIT=900 >/dev/null
     local sub_id
     sub_id="$(az account show --query id -o tsv)"
     az rest --method PATCH \
